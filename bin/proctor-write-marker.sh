@@ -2,12 +2,18 @@
 #
 # Write a proctor quiz-pass marker.
 #
-# Usage: proctor-write-marker.sh <marker-name> [repo-path]
+# Usage: proctor-write-marker.sh <marker-name> [repo-path] [commit [target-branch]]
 # Example: proctor-write-marker.sh push-main
 #          proctor-write-marker.sh push-main /Users/me/source/my-project
+#          proctor-write-marker.sh merge-feature--foo-into-main /path/to/repo feature/foo main
 #
-# When repo-path is given, git commands run against that directory.
-# When omitted, the current working directory is used.
+# The hook's block message contains the exact command to run after a pass.
+#
+# repo-path defaults to the current directory and commit to HEAD. Merge markers
+# need both the incoming commit (or branch) and the target branch.
+#
+# Push and periodic markers also update the branch's checkpoint, so that the
+# next quiz only covers changes made after this one.
 #
 # Markers are scoped per-repo using a hash of the repo root path,
 # so push-main in repo A won't collide with push-main in repo B.
@@ -15,46 +21,88 @@
 set -euo pipefail
 
 MARKER_BASE="${PROCTOR_MARKER_DIR:-$HOME/.proctor/markers}"
+PROTECTED="${PROCTOR_PROTECTED_BRANCHES:-main,master,develop,release/*}"
 
 MARKER_NAME="${1:-}"
 if [ -z "$MARKER_NAME" ]; then
-  echo "Usage: proctor-write-marker.sh <marker-name> [repo-path]" >&2
+  echo "Usage: proctor-write-marker.sh <marker-name> [repo-path] [commit [target-branch]]" >&2
   exit 1
 fi
 
 REPO_PATH="${2:-}"
-GIT_CMD="git"
+REF="${3:-HEAD}"
+TARGET="${4:-}"
+case "$MARKER_NAME" in
+  merge-*)
+    if [ -z "${3:-}" ] || [ -z "$TARGET" ]; then
+      echo "Merge markers need the incoming ref and target branch:" >&2
+      echo "  proctor-write-marker.sh $MARKER_NAME <repo-path> <incoming-ref> <target-branch>" >&2
+      exit 1
+    fi
+    ;;
+esac
+
 if [ -n "$REPO_PATH" ] && [ -d "$REPO_PATH" ]; then
-  GIT_CMD="git -C $REPO_PATH"
+  cd "$REPO_PATH"
 fi
 
-REPO_ROOT=$($GIT_CMD rev-parse --show-toplevel 2>/dev/null || echo "unknown")
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "unknown")
 REPO_ID=$(printf '%s' "$REPO_ROOT" | shasum -a 256 | cut -c1-12)
 MARKER_DIR="$MARKER_BASE/$REPO_ID"
 mkdir -p "$MARKER_DIR"
 
-# Migrate markers from legacy flat directory on first use per-repo
-for legacy in "$MARKER_BASE/$MARKER_NAME" "$MARKER_BASE"/checkpoint-*; do
-  [ -f "$legacy" ] || continue
-  dest="$MARKER_DIR/$(basename "$legacy")"
-  [ -f "$dest" ] || mv "$legacy" "$dest" 2>/dev/null || true
-done
-
-# Migrate from legacy /tmp/proctor/
-if [ -d "/tmp/proctor" ] && [ "$MARKER_DIR" != "/tmp/proctor" ]; then
-  for legacy in /tmp/proctor/*; do
-    [ -f "$legacy" ] || continue
-    dest="$MARKER_DIR/$(basename "$legacy")"
-    [ -f "$dest" ] || mv "$legacy" "$dest" 2>/dev/null || true
+# Find where a commit's unpublished work starts: the closest point it shares
+# with the remote copies of the protected branches, or with the local ones if
+# there are no remote ones. Keep in sync with proctor.sh.
+review_base() {
+  local pattern tips
+  local locals=() remotes=('refs/remotes/*/HEAD')
+  IFS=',' read -ra PATTERNS <<< "develop,main,master,$PROTECTED"
+  for pattern in "${PATTERNS[@]}"; do
+    pattern="${pattern//[[:space:]]/}"
+    [ -n "$pattern" ] || continue
+    locals+=("refs/heads/$pattern")
+    remotes+=("refs/remotes/*/$pattern")
   done
-  rmdir /tmp/proctor 2>/dev/null || true
+  tips=$(git for-each-ref --format='%(objectname)' "${remotes[@]}" | sort -u)
+  [ -n "$tips" ] || tips=$(git for-each-ref --format='%(objectname)' "${locals[@]}" | sort -u)
+  # shellcheck disable=SC2086 # one argument per tip
+  [ -z "$tips" ] || git merge-base "$1" $tips 2>/dev/null || true
+}
+
+# Hash what changed between two commits, ignoring line numbers and blob ids.
+# Keep in sync with proctor.sh.
+diff_hash() {
+  git diff --no-ext-diff --no-textconv --no-color --binary "$1" "$2" \
+    | LC_ALL=C sed -e '/^index /d' -e 's/^@@ -[0-9,]* +[0-9,]* @@.*/@@/' \
+    | git hash-object --stdin
+}
+
+if ! COMMIT=$(git rev-parse -q --verify "${REF}^{commit}"); then
+  echo "Cannot resolve '$REF' to a commit" >&2
+  exit 1
 fi
 
-MERGE_BASE=$($GIT_CMD merge-base HEAD develop 2>/dev/null || $GIT_CMD merge-base HEAD main 2>/dev/null || $GIT_CMD merge-base HEAD master 2>/dev/null || echo "")
-CURRENT_HEAD=$($GIT_CMD rev-parse HEAD 2>/dev/null || echo "")
+if [ -n "$TARGET" ]; then
+  TARGET_COMMIT=$(git rev-parse -q --verify "refs/heads/$TARGET^{commit}" || git rev-parse -q --verify "refs/remotes/origin/$TARGET^{commit}" || echo "")
+  BASE=""
+  if [ -n "$TARGET_COMMIT" ]; then
+    BASE=$(git merge-base "$TARGET_COMMIT" "$COMMIT" || echo "")
+  fi
+else
+  BASE=$(review_base "$COMMIT")
+fi
+
+# No diff hash when the commit is on the base branch itself: the diff is empty
+# by definition, so only the commit can be compared.
 DIFF_HASH=""
-if [ -n "$MERGE_BASE" ] && [ "$MERGE_BASE" != "$CURRENT_HEAD" ]; then
-  DIFF_HASH=$($GIT_CMD diff "$MERGE_BASE" HEAD | git hash-object --stdin)
+if [ -n "$BASE" ] && [ "$BASE" != "$COMMIT" ]; then
+  DIFF_HASH=$(diff_hash "$BASE" "$COMMIT")
 fi
 
-printf '%s\n%s\n' "$CURRENT_HEAD" "$DIFF_HASH" > "$MARKER_DIR/$MARKER_NAME"
+printf '%s\n%s\n' "$COMMIT" "$DIFF_HASH" > "$MARKER_DIR/$MARKER_NAME"
+case "$MARKER_NAME" in
+  push-*|periodic-*)
+    cp "$MARKER_DIR/$MARKER_NAME" "$MARKER_DIR/checkpoint-${MARKER_NAME#*-}"
+    ;;
+esac

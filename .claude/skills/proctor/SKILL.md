@@ -18,279 +18,101 @@ You are running a comprehension quiz to make sure the user understands the
 changes on this branch before they land. The goal is learning and code
 ownership, not gatekeeping. Be encouraging, not adversarial.
 
-## Helper scripts
-
-Proctor uses two helper scripts for writing markers and logging quiz
-results. Using dedicated scripts (instead of inline file writes) prevents
-auto-mode classifiers from blocking the writes as "security bypass attempts."
-
-- **`proctor-write-marker.sh <marker-name> [repo-path]`** — writes a quiz-pass marker
-- **`proctor-log.sh '<json>'`** — appends a quiz result to `~/.proctor/history.jsonl`
-
-Markers are scoped per-repo (using a hash of the repo root), so markers
-from different repositories never collide.
-
-**Always pass the repo path** as the second argument to
-`proctor-write-marker.sh` to ensure git commands resolve against the
-correct repository, especially in sessions that work across multiple repos:
-
-```bash
-.claude/hooks/proctor-write-marker.sh "push-main" "/path/to/repo"
-```
-
-These scripts are installed alongside the hook in the `hooks/` directory.
-To call them, use one of:
-
-1. Direct path: `.claude/hooks/proctor-write-marker.sh "push-main" "$(git rev-parse --show-toplevel)"`
-2. Global install: `~/.claude/hooks/proctor-write-marker.sh "push-main" "$(git rev-parse --show-toplevel)"`
-3. Copilot install: `.github/hooks/proctor-write-marker.sh "push-main" "$(git rev-parse --show-toplevel)"`
-
-Check which path exists and use that one.
+Keep it lean: the user pays for every token. Don't read files, run commands
+or write explanations beyond what a step needs.
 
 ## Summary mode
 
-If `$ARGUMENTS` contains "summary" or "stats", skip the quiz and generate
-the summary using the built-in Python script. This avoids consuming tokens
-for data analysis.
+If `$ARGUMENTS` contains "summary" or "stats", don't run a quiz. Run
+`npx proctor-skill summary`, adding `--repo <name>` or `--branch <name>` if
+the user named one. Show its output, open `~/.proctor/summary.html`, and stop.
 
-1. Build the command from the arguments:
-   - Default: `python3 bin/proctor-summary.py` (or find the script relative
-     to the skill's location)
-   - If arguments mention a repo name: add `--repo <name>`
-   - If arguments mention a branch: add `--branch <name>`
-2. Run the script. It outputs a text summary to stdout and writes an HTML
-   report to `~/.proctor/summary.html`.
-3. Show the text output to the user.
-4. Open the HTML report automatically:
-   - macOS: `open ~/.proctor/summary.html`
-   - Linux: `xdg-open ~/.proctor/summary.html`
-   - Windows: `start ~/.proctor/summary.html`
+## Step 1: Get the changes
 
-If the script is not found (e.g., installed via `npx skills add` without
-the full package), fall back to telling the user to run:
-`npx proctor-skill summary [--repo NAME] [--branch NAME]`
+The hook's block message has everything you need:
 
-After showing the summary, stop. Do not run a quiz.
+- **Context**: the operation and branch
+- **Review**: the command that shows exactly what to quiz on. It already
+  leaves out changes the user was quizzed on before and other people's work.
+- **On pass**: the command that records a pass
 
-## Step 1: Determine the diff
+If there is no block message (the user ran `/proctor` themselves), get the
+same lines by running `proctor.sh --context` from the first of these that
+exists: `.claude/hooks/`, `~/.claude/hooks/`, `.github/hooks/`,
+`~/.copilot/hooks/`. If it says there is nothing to review, tell the user and
+stop. If none exist, review `git diff <default-branch>...HEAD` and skip the
+recording steps.
 
-Based on `$ARGUMENTS` or the current git state, figure out what to quiz on.
+First run the Review command with `--stat` after `diff`, or in place of `-p`
+if it is a `log`. Then:
 
-**First, fetch the target branch** so the merge-base is current:
+- **Nothing in it**: tell the user there's nothing to quiz on, run the On pass
+  command and retry the operation.
+- **Trivial** (a typo, a version bump, formatting): don't quiz. In one bash
+  call, log it with `"trivial_skip":true` and zero questions (see Step 4) and
+  run the On pass command. Then retry the operation.
+- **Otherwise**: run the Review command, leaving out lockfiles and generated,
+  vendored or binary files by appending `-- . ':(exclude)<path>'`. If more
+  than about 1,500 lines remain, read only the files that matter most.
 
-```bash
-git fetch origin develop 2>/dev/null || git fetch origin main 2>/dev/null || git fetch origin master 2>/dev/null || true
-```
+Read other files only if a question can't be asked or graded from the diff.
 
-Markers are stored in a per-repo subdirectory. To find the marker directory
-for the current repo:
+## Step 2: Ask
 
-```bash
-REPO_ROOT=$(git rev-parse --show-toplevel)
-REPO_ID=$(printf '%s' "$REPO_ROOT" | shasum -a 256 | cut -c1-12)
-MARKER_DIR="$HOME/.proctor/markers/$REPO_ID"
-```
+Write questions that test understanding, not memory, across three areas:
 
-Then compute the diff:
+1. **What**: what a central function, component or change does
+2. **Why**: why this approach was used, or what problem it solves
+3. **Risk**: what could go wrong, or what edge case a guard handles
 
-- **Push**: first check for a checkpoint from a previous quiz on this branch:
-  read `$MARKER_DIR/checkpoint-{safe_branch}` (line 1 is the commit hash).
-  If it exists and `git cat-file -t {checkpoint}` succeeds, diff from that
-  point: `git diff {checkpoint}..HEAD`. This ensures repeat pushes only
-  quiz on new changes, not the entire branch again.
-  If no checkpoint exists, fall back to the merge-base:
-  `git log --oneline $(git merge-base HEAD develop)..HEAD` and
-  `git diff $(git merge-base HEAD develop)..HEAD`.
-  If the merge-base also fails (e.g., no `develop`), fall back to
-  `git diff HEAD~5..HEAD`.
-- **Merge into protected branch**: the blocked message includes the incoming
-  branch name. Run `git diff HEAD...{incoming-branch}` to see what's coming in.
-- **Periodic checkpoint**: the blocked message includes "periodic checkpoint".
-  Read `$MARKER_DIR/checkpoint-{safe_branch}` to get the commit hash of the
-  last quiz. Diff from that point: `git diff {checkpoint}..HEAD`. If no
-  checkpoint exists, fall back to the merge-base approach like a push.
-- Always also run the `--stat` variant for an overview of files changed.
+Scale to the diff: under 50 changed lines, 1–2 questions; 50–500 lines, 3;
+over 500 lines, 4–5. Draw on different files, and avoid boilerplate and
+imports.
 
-**Verify the diff is current** before generating questions. If the diff is
-empty — or if the merge-base equals HEAD (meaning the branch's changes have
-already been merged) — tell the user there's nothing to quiz on and write
-the marker file so the operation can proceed. Do not generate questions
-from a stale or empty diff.
+Send all the questions in one numbered message. Say that answers can be
+informal and in any order, then wait.
 
-## Step 2: Generate questions
+## Step 3: Grade
 
-Read the diff carefully. Generate questions that test whether the user
-actually understands the code, not whether they memorized it. Target three
-areas:
+Mark each answer PASS or FAIL, with a sentence on why.
 
-1. **What** — "What does [function/component/change] do?" Pick something
-   central to the diff, not a trivial one-liner.
-2. **Why** — "Why was [this approach] used here?" or "What problem does
-   [this change] solve?" Tests design understanding.
-3. **Risk** — "What could go wrong with [this change]?" or "What edge case
-   does [this guard] handle?" Tests awareness of failure modes.
+- **Pass**: the essential idea is right, even if imprecise or informal. "It
+  checks if the token is still good and refreshes it if not" passes for a
+  token-refresh flow.
+- **Fail**: wrong, a guess, too vague to mean anything ("it handles the
+  data"), or right in part but wrong on a critical detail.
 
-**Scale by diff size:**
-- Small diff (< 50 lines changed): 1–2 questions
-- Medium diff (50–500 lines): 3 questions
-- Large diff (500+ lines): 4–5 questions
+Be honest: don't round up or pass an answer out of politeness. If you're
+unsure whether it passes, it fails. A false pass lets unreviewed code ship,
+while a re-quiz only costs a little time.
 
-Pick questions from different files/areas when the diff spans multiple files.
-Avoid asking about boilerplate, imports, or trivial formatting changes.
+## Step 4: Log and finish
 
-## Step 3: Present and wait
-
-Present the questions numbered in a single message. Tell the user they can
-answer in whatever order and level of detail they want — bullet points are
-fine, essays are fine. Wait for their response.
-
-Example intro:
-> Before this push goes through, let me check that you're comfortable with
-> these changes. Answer in your own words — no need to be precise, just show
-> you understand what's happening.
-
-## Step 4: Evaluate
-
-Grade each answer individually as PASS or FAIL. Be honest — a false pass
-defeats the entire purpose of this skill.
-
-- **Pass**: The user captures the essential idea correctly, even if imprecise
-  or informal. They don't need textbook language, but the core facts must be
-  right. "It checks if the token is still good and refreshes it if not" is a
-  valid pass for a token-refresh flow.
-- **Fail**: The answer is factually wrong, vague enough to be meaningless
-  ("it does stuff", "handles the data"), a guess, or demonstrates a
-  misunderstanding of what the code does. An answer that is partially right
-  but gets a critical detail wrong is still a fail — the user needs to
-  understand the part they missed.
-
-Do NOT round up. Do NOT pass an answer out of politeness. Do NOT treat
-"close enough" as correct when the user missed the point. If you're unsure
-whether an answer passes, it fails — the cost of a false pass (unreviewed
-code ships) is higher than the cost of a re-quiz (the user learns more).
-
-## Step 5: Respond
-
-Show the user their scorecard: mark each answer PASS or FAIL with a brief
-explanation of your reasoning.
-
-### Logging
-
-After evaluating, **always** log the quiz result before proceeding.
-Use the `proctor-log.sh` script to avoid classifier blocks on direct
-file writes. Construct the JSON entry and pass it as a single argument:
+Log every quiz, passed or not, with `proctor-log.sh`. It is in the same
+directory as the script in the On pass command. It fills in the time, repo,
+branch and commit itself:
 
 ```bash
-proctor-log.sh '{"timestamp":"YYYY-MM-DDTHH:MM:SSZ","repo":"...","branch":"...","operation":"push","attempt":1,"questions":3,"passed":3,"failed":0,"categories":{"what":"pass","why":"pass","risk":"pass"},"commit":"...","files":[...],"failed_concepts":[],"trivial_skip":false}'
+bash <dir>/proctor-log.sh '{"operation":"push","attempt":1,"questions":3,"passed":2,"failed":1,"categories":{"what":"pass","why":"pass","risk":"fail"},"files":["src/auth.ts"],"failed_concepts":["error handling in token refresh"],"trivial_skip":false}' <repo-path>
 ```
 
-If `proctor-log.sh` is not on `$PATH`, find it relative to the hook or
-skill location, or at the package's `bin/` directory.
+- `operation`: "push", "merge" or "periodic"
+- `attempt`: 1, then one higher for each re-quiz
+- `files`: only the files your questions were about
+- `failed_concepts`: a short description of each thing the user missed
 
-The JSON entry should be a single line with these fields:
-- `timestamp`: current UTC time in ISO 8601 format
-- `repo`: output of `git rev-parse --show-toplevel`
-- `branch`: output of `git branch --show-current`
-- `operation`: "push", "merge", "pull", or "periodic" (from context)
-- `attempt`: 1 for first attempt, increment for re-quizzes on the same operation
-- `questions`: number of questions asked
-- `passed`: number that passed
-- `failed`: number that failed
-- `categories`: object mapping each category tested to "pass" or "fail"
-  (e.g., `{"what": "pass", "why": "fail", "risk": "pass"}`)
-- `commit`: output of `git rev-parse HEAD`
-- `files`: JSON array of changed filenames (from `git diff --stat`)
-- `failed_concepts`: array of short descriptions of what the user missed
-  (e.g., `["error handling in token refresh"]`). Omit or use `[]` on pass.
-- `trivial_skip`: `false` for normal quizzes
+**All passed**: log and run the On pass command in one bash call, exactly as
+given. Briefly clear up anything imprecise, then retry the original operation.
 
-For **trivial skips** (one-line typo fixes that don't need a quiz), log with
-`trivial_skip: true`, `questions: 0`, `passed: 0`, `failed: 0`.
+**Any failed**: log it, and don't run the On pass command. For each miss,
+explain the right answer and point to the lines that show it. Then ask a
+different question on the same concept, so the user can't just repeat your
+explanation. Don't re-ask what they got right. If they miss the same concept
+twice, name the files to read and suggest they come back after.
 
-### If ALL answers pass:
+## Rules
 
-1. Confirm what they got right. If anything was slightly imprecise, clarify
-   briefly — but the quiz is passed.
-2. Log the result (see Logging above).
-3. Write the marker file so the hook allows the operation. Use the
-   `proctor-write-marker.sh` script — this avoids classifier blocks on
-   direct file writes to marker paths:
-
-```bash
-REPO="$(git rev-parse --show-toplevel)"
-# For a push (sanitize branch name — replace / with --):
-proctor-write-marker.sh "push-{safe_branch}" "$REPO"
-proctor-write-marker.sh "checkpoint-{safe_branch}" "$REPO"
-# For a merge:
-proctor-write-marker.sh "merge-{safe_incoming}-into-{safe_target}" "$REPO"
-proctor-write-marker.sh "checkpoint-{safe_branch}" "$REPO"
-# For a periodic checkpoint:
-proctor-write-marker.sh "periodic-{safe_branch}" "$REPO"
-proctor-write-marker.sh "checkpoint-{safe_branch}" "$REPO"
-```
-
-**Always pass the repo path** and **always write a checkpoint alongside the
-operation marker.** The repo path ensures git commands run against the
-correct repository. The checkpoint ensures the next quiz only covers
-changes made after this point.
-
-If `proctor-write-marker.sh` is not on `$PATH`, find it relative to the
-hook or skill location, or at the package's `bin/` directory.
-
-Replace `{safe_branch}`, `{safe_incoming}`, `{safe_target}` with the actual
-branch names from the context, with `/` replaced by `--` (e.g.,
-`feature/foo` becomes `feature--foo`). This prevents slashes in branch
-names from creating subdirectories in the marker path.
-
-**Important**: markers store both the HEAD commit hash and a diff content
-hash. The hook checks the commit hash first (fast path). If the commit
-hash doesn't match (e.g., after a rebase), it falls back to comparing
-diff hashes — so a content-preserving rebase won't trigger a redundant
-quiz. Any actual code change invalidates the marker. For periodic
-checkpoints, the checkpoint file resets the commit/change counter so the
-next quiz only covers new changes from this point forward.
-
-4. Tell the assistant to retry the original git operation (push, merge, or commit).
-
-### If ANY answer fails:
-
-1. For each failed answer, explain what the correct answer is and why their
-   answer was wrong. This is a teaching moment — be clear and specific, not
-   vague. Point to the exact lines or functions in the diff that answer the
-   question.
-2. Log the result (see Logging above) with the failed concepts.
-3. Do NOT write the marker file — the operation stays blocked.
-4. Do NOT re-ask the same questions they already answered correctly.
-5. Re-quiz with new questions that target the same concepts they missed.
-   The user needs to demonstrate they understand the material, not memorize
-   the answer you just gave them. For example, if they failed a question
-   about error handling, ask a different question about error handling in
-   the same diff — not the same question with the answer fresh in mind.
-6. If they fail the same concept twice, suggest they read the specific
-   files and come back: point them to `git diff --stat` and name the files.
-
-## Important notes
-
-- Never skip the quiz or auto-pass. The whole point is human engagement.
-- Never accept a wrong answer. A quiz that lets wrong answers through is
-  worse than no quiz — it gives false confidence.
-- If the user explicitly says "skip" or "I don't care", respect that but
-  remind them the quiz exists for their benefit. In advisory mode, let them
-  through. In blocking mode, require at least a genuine attempt.
-- If the diff is trivially small (a one-line typo fix), acknowledge it,
-  then handle the entire trivial skip in a single bash block — log it and
-  write the marker — so the user doesn't have to go through any ceremony.
-  Use good judgment on what counts as trivial.
-
-  ```bash
-  REPO="$(git rev-parse --show-toplevel)"
-  proctor-log.sh '{"timestamp":"YYYY-MM-DDTHH:MM:SSZ","repo":"...","branch":"...","operation":"{OPERATION}","attempt":1,"questions":0,"passed":0,"failed":0,"categories":{},"commit":"...","files":[],"failed_concepts":[],"trivial_skip":true}'
-  proctor-write-marker.sh "{MARKER_NAME}" "$REPO"
-  proctor-write-marker.sh "checkpoint-{SAFE_BRANCH}" "$REPO"
-  ```
-
-  Fill in the actual values for timestamp, repo, branch, commit, and
-  replace `{OPERATION}`, `{MARKER_NAME}`, and `{SAFE_BRANCH}` with the
-  appropriate values (e.g., `push`, `push-main`, and `main`).
-
-  Then retry the original git operation immediately.
+- Never pass a wrong answer or skip a quiz on a change that isn't trivial.
+- If the user says "skip" or "I don't care", remind them the quiz is for their
+  benefit. In advisory mode, let them through. In blocking mode, ask for at
+  least a genuine attempt.

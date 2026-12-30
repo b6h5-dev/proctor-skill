@@ -2,13 +2,22 @@
 #
 # Proctor — PreToolUse hook for Claude Code
 #
-# Blocks git push, git merge into protected branches, and git commit when
+# Blocks git push, merges into protected branches, and git commit when
 # periodic quiz thresholds are exceeded — until the user passes a
 # comprehension quiz via /proctor.
 #
-# Markers store the quizzed HEAD commit hash and a diff content hash. The
-# commit hash is the fast path; the diff hash is a fallback so that
-# content-preserving rebases don't invalidate a passed quiz.
+# Every block costs the user tokens, so the hook only blocks when there are
+# changes the user has not been quizzed on. The block message carries the exact
+# diff to review and the command that records a pass, so the skill doesn't have
+# to work them out.
+#
+# Markers store the quizzed commit hash and a diff content hash. The commit
+# hash is the fast path; the diff hash is a fallback so that content-preserving
+# rebases don't invalidate a passed quiz.
+#
+# Usage:
+#   proctor.sh            - run as a hook (reads the tool call from stdin)
+#   proctor.sh --context  - print what a quiz on the current branch should cover
 #
 # Environment variables:
 #   PROCTOR_MODE                - "blocking" (default) or "advisory"
@@ -18,75 +27,288 @@
 
 set -euo pipefail
 
-INPUT=$(cat)
-
-# Quick exit for tools that don't run shell commands (e.g., file edits, reads).
-# Avoids the python3 overhead when the hook fires without a matcher filter.
-if ! printf '%s' "$INPUT" | grep -q '"command"'; then
-  exit 0
-fi
-
-# Extract command and working directory from the hook input.
-# The Bash tool's CWD may differ from the session's primary working directory
-# (e.g., when pushing from a different repo than where the session started).
-eval "$(printf '%s' "$INPUT" | python3 -c "
-import json, sys, shlex
-data = json.load(sys.stdin)
-cmd = data.get('tool_input', {}).get('command', '')
-cwd = data.get('tool_input', {}).get('cwd', '') or data.get('cwd', '')
-print(f'COMMAND={shlex.quote(cmd)}')
-print(f'TOOL_CWD={shlex.quote(cwd)}')
-")"
-
-if [ -z "$COMMAND" ]; then
-  exit 0
-fi
-
-# Change to the Bash tool's working directory so git commands resolve against
-# the correct repo, not the session's primary working directory.
-if [ -n "$TOOL_CWD" ] && [ -d "$TOOL_CWD" ]; then
-  cd "$TOOL_CWD"
-fi
-
-# Also handle explicit directory changes in the command itself:
-# "cd /path/to/repo && git push" or "git -C /path/to/repo push"
-CMD_CWD=$(printf '%s' "$COMMAND" | grep -oE '(^|&&\s*|;\s*)cd\s+\S+' | tail -1 | awk '{print $NF}' || true)
-if [ -z "$CMD_CWD" ]; then
-  CMD_CWD=$(printf '%s' "$COMMAND" | grep -oE 'git\s+-C\s+\S+' | head -1 | awk '{print $NF}' || true)
-fi
-if [ -n "$CMD_CWD" ] && [ -d "$CMD_CWD" ]; then
-  cd "$CMD_CWD"
-fi
-
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MODE="${PROCTOR_MODE:-blocking}"
 PROTECTED="${PROCTOR_PROTECTED_BRANCHES:-main,master,develop,release/*}"
 COMMIT_INTERVAL="${PROCTOR_COMMIT_INTERVAL:-0}"
 CHANGE_THRESHOLD="${PROCTOR_CHANGE_THRESHOLD:-0}"
 MARKER_BASE="${PROCTOR_MARKER_DIR:-$HOME/.proctor/markers}"
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "unknown")
-REPO_ID=$(printf '%s' "$REPO_ROOT" | shasum -a 256 | cut -c1-12)
-MARKER_DIR="$MARKER_BASE/$REPO_ID"
-mkdir -p "$MARKER_DIR"
+EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 
-# Migrate markers from legacy flat directory (no repo scoping)
-for legacy in "$MARKER_BASE"/push-* "$MARKER_BASE"/merge-* "$MARKER_BASE"/periodic-* "$MARKER_BASE"/checkpoint-* "$MARKER_BASE"/pull-on-*; do
-  [ -f "$legacy" ] || continue
-  dest="$MARKER_DIR/$(basename "$legacy")"
-  [ -f "$dest" ] || mv "$legacy" "$dest" 2>/dev/null || true
-done
+# Fetches made by this hook must never wait for a password
+export GIT_TERMINAL_PROMPT=0
 
-# Migrate markers from legacy /tmp/proctor/
-if [ -d "/tmp/proctor" ]; then
-  for legacy in /tmp/proctor/*; do
-    [ -f "$legacy" ] || continue
-    dest="$MARKER_DIR/$(basename "$legacy")"
-    [ -f "$dest" ] || mv "$legacy" "$dest" 2>/dev/null || true
-  done
-  rmdir /tmp/proctor 2>/dev/null || true
-fi
+# Reads the hook input and prints the git operations the command would really
+# run, one per line: operation, directory and arguments, separated by \x1f.
+# Git commands that only appear in quoted text, heredocs or comments are not
+# operations, and neither are ones that publish no code (dry runs, deletions).
+read -r -d '' PARSER <<'PY' || true
+import json, os, re, sys
+
+RESERVED = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+WRAPPERS = {"command", "builtin", "env", "sudo", "nohup", "exec", "noglob", "timeout"}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
+TAKES_VALUE = {
+    "push": {"-o", "--push-option", "--receive-pack", "--exec", "--repo"},
+    "merge": {"-m", "-F", "--file", "-s", "--strategy", "-X",
+              "--strategy-option", "--cleanup", "--into-name"},
+    "fetch": {"--depth", "--deepen", "--shallow-since", "--shallow-exclude",
+              "-o", "--server-option", "-j", "--jobs", "--upload-pack", "--refmap"},
+}
+TAKES_VALUE["pull"] = TAKES_VALUE["merge"] | TAKES_VALUE["fetch"]
+
+
+class Shell:
+    """Splits a shell command into the argument lists of its commands."""
+
+    def __init__(self, text):
+        self.s, self.i, self.commands, self.heredocs = text, 0, [], []
+        while self.i < len(self.s):
+            self.parse()
+
+    def balanced(self, opening, closing):
+        depth = 1
+        while self.i < len(self.s) and depth:
+            depth += {opening: 1, closing: -1}.get(self.s[self.i], 0)
+            self.i += 1
+
+    def expansion(self):
+        """Skip a $ or ` expansion, collecting any commands inside it."""
+        s = self.s
+        if s.startswith("$((", self.i):
+            self.i += 2
+            self.balanced("(", ")")
+        elif s.startswith("$(", self.i):
+            self.i += 2
+            self.parse()
+        elif s.startswith("${", self.i):
+            self.i += 2
+            self.balanced("{", "}")
+        elif s[self.i] == "`":
+            end = self.i + 1
+            while end < len(s) and s[end] != "`":
+                end += 2 if s[end] == "\\" else 1
+            self.commands += Shell(s[self.i + 1:end].replace("\\`", "`")).commands
+            self.i = end + 1
+        else:
+            self.i += 1
+        return "$"
+
+    def quoted(self):
+        """Read a quoted string starting at the current quote."""
+        quote, out = self.s[self.i], ""
+        self.i += 1
+        while self.i < len(self.s) and self.s[self.i] != quote:
+            c = self.s[self.i]
+            if quote == '"' and c == "\\":
+                out += self.s[self.i + 1:self.i + 2]
+                self.i += 2
+            elif quote == '"' and c in "$`":
+                out += self.expansion()
+            else:
+                out += c
+                self.i += 1
+        self.i += 1
+        return out
+
+    def skip_heredocs(self):
+        for word, tabs in self.heredocs:
+            while self.i < len(self.s):
+                end = self.s.find("\n", self.i)
+                end = len(self.s) if end < 0 else end
+                line = self.s[self.i:end]
+                self.i = end + 1
+                if (line.lstrip("\t") if tabs else line) == word:
+                    break
+        self.heredocs = []
+
+    def parse(self):
+        """Collect commands up to the closing parenthesis or the end."""
+        s = self.s
+        words, word, target = [], None, False
+
+        def end_word():
+            nonlocal word, target
+            if word is not None:
+                if target:
+                    target = False
+                else:
+                    words.append(word)
+            word = None
+
+        def end_command():
+            nonlocal words, target
+            end_word()
+            if words:
+                self.commands.append(words)
+            words, target = [], False
+
+        while self.i < len(s):
+            c = s[self.i]
+            if c == "\\":
+                if s[self.i + 1:self.i + 2] != "\n":
+                    word = (word or "") + s[self.i + 1:self.i + 2]
+                self.i += 2
+            elif s.startswith("$'", self.i):
+                self.i += 2
+                word = word or ""
+                while self.i < len(s) and s[self.i] != "'":
+                    self.i += 1 if s[self.i] == "\\" else 0
+                    word += s[self.i:self.i + 1]
+                    self.i += 1
+                self.i += 1
+            elif c in "'\"":
+                word = (word or "") + self.quoted()
+            elif c in "$`":
+                word = (word or "") + self.expansion()
+            elif c == "#" and word is None:
+                while self.i < len(s) and s[self.i] != "\n":
+                    self.i += 1
+            elif c in " \t\r":
+                end_word()
+                self.i += 1
+            elif c == "\n":
+                end_command()
+                self.i += 1
+                self.skip_heredocs()
+            elif c in "<>" or s.startswith("&>", self.i):
+                if word is not None and word.isdigit():
+                    word = None
+                end_word()
+                if s.startswith(("<(", ">("), self.i):
+                    self.i += 2
+                    self.parse()
+                    word = "$"
+                elif s.startswith("<<", self.i) and not s.startswith("<<<", self.i):
+                    tabs = s.startswith("<<-", self.i)
+                    m = re.compile(r"<<-?[ \t]*((?:'[^']*'|\"[^\"]*\"|\\.|[^\s;&|<>()])*)").match(s, self.i)
+                    self.heredocs.append((re.sub(r"['\"\\]", "", m.group(1)), tabs))
+                    self.i = m.end()
+                else:
+                    self.i = re.compile(r"&>>?|<<<|[<>][<>&|]?").match(s, self.i).end()
+                    target = True
+            elif c in ";&|":
+                end_command()
+                self.i += 1
+            elif c == "(":
+                end_command()
+                self.i += 1
+                if s.startswith("(", self.i):
+                    self.balanced("(", ")")
+                else:
+                    self.parse()
+            elif c == ")":
+                end_command()
+                self.i += 1
+                return
+            else:
+                word = (word or "") + c
+                self.i += 1
+        end_command()
+
+
+def positionals(args, takes_value=frozenset()):
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in takes_value:
+            skip = True
+        elif a == "-" or not a.startswith("-"):
+            out.append(a)
+    return out
+
+
+def join(cwd, path):
+    new = os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
+    return new if os.path.isdir(new) else cwd
+
+
+def emit(op, cwd, args=()):
+    print("\x1f".join([op, cwd, " ".join(re.sub(r"\s", "_", a) for a in args)]))
+
+
+def git(args, cwd):
+    while args and args[0].startswith("-"):
+        if args[0] == "-C" and len(args) > 1:
+            cwd = join(cwd, args[1])
+        takes = args[0] in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+        args = args[2 if takes else 1:]
+    if not args:
+        return
+    op, args = args[0], args[1:]
+    if {"--help", "-h"} & set(args):
+        return
+    rest = positionals(args, TAKES_VALUE.get(op, frozenset()))
+    if op == "push":
+        short = "".join(a[1:] for a in args if re.fullmatch(r"-[a-np-zA-Z46]+", a))
+        if {"--dry-run", "--delete"} & set(args) or set("nd") & set(short):
+            return
+        refs, it = [], iter(rest[1:])
+        for ref in it:
+            if ref == "tag":
+                next(it, None)
+            elif not re.match(r"\+?(refs/tags/|:.)", ref):
+                refs.append(ref)
+        # Only tags or deletions
+        if not refs and (len(rest) > 1 or "--tags" in args):
+            return
+        emit(op, cwd, rest[:1] + refs)
+    elif op == "merge":
+        if not {"--abort", "--continue", "--quit"} & set(args):
+            emit(op, cwd, rest)
+    elif op in ("pull", "fetch"):
+        if "--dry-run" not in args:
+            emit(op, cwd, ["--all"] if op == "fetch" and "--all" in args else rest)
+    elif op == "commit":
+        if "--dry-run" not in args:
+            emit(op, cwd)
+    elif op in ("checkout", "switch") and "--" not in args:
+        create = {"-b", "-B", "-c", "-C", "--orphan", "--create", "--force-create"}
+        new = [b for a, b in zip(args, args[1:]) if a in create]
+        if new:
+            emit("create", cwd, new[:1])
+        elif rest:
+            emit("checkout", cwd, ["@{-1}" if rest[0] == "-" else rest[0]])
+
+
+def run(text, cwd):
+    for words in Shell(text).commands:
+        while words and (words[0] in RESERVED or ASSIGNMENT.match(words[0])):
+            words = words[1:]
+        while words and os.path.basename(words[0]) in WRAPPERS:
+            timeout = os.path.basename(words[0]) == "timeout"
+            words = words[1:]
+            while words and (words[0].startswith("-") or ASSIGNMENT.match(words[0])):
+                words = words[2 if words[0] in ("-u", "-k", "-s") else 1:]
+            words = words[1:] if timeout else words
+        if not words:
+            continue
+        name, args = os.path.basename(words[0]), words[1:]
+        if name == "git":
+            git(args, cwd)
+        elif name in ("cd", "pushd"):
+            cwd = join(cwd, (positionals(args) or ["~"])[0])
+        elif name == "eval":
+            cwd = run(" ".join(args), cwd)
+        elif name in SHELLS:
+            for flag, script in zip(args, args[1:]):
+                if re.fullmatch(r"-[a-z]*c", flag):
+                    run(script, cwd)
+                    break
+    return cwd
+
+
+data = json.load(sys.stdin)
+tool = data.get("tool_input") or {}
+command = tool.get("command") or ""
+if isinstance(command, str):
+    run(command, tool.get("cwd") or data.get("cwd") or os.getcwd())
+PY
 
 is_protected() {
-  local branch="$1"
+  local branch="$1" pattern
   IFS=',' read -ra PATTERNS <<< "$PROTECTED"
   for pattern in "${PATTERNS[@]}"; do
     pattern=$(echo "$pattern" | xargs)
@@ -97,313 +319,460 @@ is_protected() {
   return 1
 }
 
-# Hash the diff content for the current branch. Used to detect whether a
-# rebase changed the actual code or just rewrote commit history.
-compute_diff_hash() {
-  local base head
-  base=$(git merge-base HEAD develop 2>/dev/null || git merge-base HEAD main 2>/dev/null || git merge-base HEAD master 2>/dev/null || echo "")
-  head=$(git rev-parse HEAD 2>/dev/null || echo "")
-  # If merge-base equals HEAD we're on the base branch itself — the diff is
-  # empty by definition, so return nothing and let the commit-hash check be
-  # the only validation.
-  if [ -n "$base" ] && [ "$base" != "$head" ]; then
-    git diff "$base" HEAD | git hash-object --stdin
-  fi
-}
-
-# A marker is valid if either:
-#   1. The stored commit hash matches HEAD (fast path), or
-#   2. The stored diff hash matches the current diff (handles rebases)
-marker_matches_head() {
-  local marker="$1"
-  if [ ! -f "$marker" ]; then
-    return 1
-  fi
-  local stored_commit stored_diff
-  stored_commit=$(sed -n '1p' "$marker")
-  stored_diff=$(sed -n '2p' "$marker")
-  local head
-  head=$(git rev-parse HEAD 2>/dev/null || echo "")
-  if [ -n "$stored_commit" ] && [ "$stored_commit" = "$head" ]; then
-    return 0
-  fi
-  if [ -n "$stored_diff" ]; then
-    local current_diff
-    current_diff=$(compute_diff_hash)
-    if [ "$stored_diff" = "$current_diff" ]; then
-      return 0
-    fi
-  fi
-  return 1
-}
-
-# Check ALL markers (any branch) for a matching diff hash. This lets a quiz
-# pass on feature/foo carry over to release/2.0.0 when the content is identical.
-any_marker_matches_diff() {
-  local current_diff
-  current_diff=$(compute_diff_hash)
-  if [ -z "$current_diff" ]; then
-    return 1
-  fi
-  for marker in "$MARKER_DIR"/*; do
-    [ -f "$marker" ] || continue
-    local stored_diff
-    stored_diff=$(sed -n '2p' "$marker")
-    if [ -n "$stored_diff" ] && [ "$stored_diff" = "$current_diff" ]; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-block_or_advise() {
-  local message="$1"
-  if [ "$MODE" = "advisory" ]; then
-    echo "$message"
-    exit 0
-  fi
-  echo "$message" >&2
-  exit 2
-}
-
-# If the diff for this branch is empty (branch tip == merge-base), write the
-# marker and exit. This avoids invoking the skill for a no-op push/merge.
-auto_pass_if_empty_diff() {
-  local marker="$1"
-  local base head
-  base=$(git merge-base HEAD develop 2>/dev/null || git merge-base HEAD main 2>/dev/null || git merge-base HEAD master 2>/dev/null || echo "")
-  head=$(git rev-parse HEAD 2>/dev/null || echo "")
-  if [ -n "$base" ] && [ "$base" = "$head" ]; then
-    printf '%s\n\n' "$head" > "$marker"
-    exit 0
-  fi
-  local diff_stat
-  diff_stat=$(git diff --shortstat "$base" HEAD 2>/dev/null || echo "")
-  if [ -n "$base" ] && [ -z "$diff_stat" ]; then
-    local diff_hash
-    diff_hash=$(compute_diff_hash)
-    printf '%s\n%s\n' "$head" "$diff_hash" > "$marker"
-    exit 0
-  fi
-}
-
 # Sanitize branch names for use in file paths (replace / with --)
 sanitize() {
   printf '%s' "$1" | sed 's|/|--|g'
 }
 
-CURRENT_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
-SAFE_BRANCH=$(sanitize "$CURRENT_BRANCH")
-
-# Determine the effective branch for merge checks. If the command includes
-# "git checkout/switch <branch>" before the merge, use that target instead of
-# the actual current branch — the checkout hasn't executed yet at hook time.
-effective_merge_branch() {
-  local cmd="$1"
-  local target
-  target=$(printf '%s' "$cmd" | grep -oE 'git\s+(checkout|switch)\s+\S+' | head -1 | awk '{print $NF}')
-  if [ -n "$target" ]; then
-    echo "$target"
-  else
-    echo "$CURRENT_BRANCH"
-  fi
+is_ancestor() {
+  git merge-base --is-ancestor "$1" "$2" 2>/dev/null
 }
 
-# Read the checkpoint commit hash for periodic quizzes on this branch.
-# Returns empty string if no checkpoint exists.
-get_checkpoint() {
-  local checkpoint_file="$MARKER_DIR/checkpoint-${SAFE_BRANCH}"
-  if [ -f "$checkpoint_file" ]; then
-    cat "$checkpoint_file"
-  fi
+commit_of() {
+  git rev-parse -q --verify "$1^{commit}" 2>/dev/null || true
 }
 
-# Count commits since the checkpoint (or all branch commits if no checkpoint).
-commits_since_checkpoint() {
-  local checkpoint
-  checkpoint=$(get_checkpoint)
-  if [ -n "$checkpoint" ] && git cat-file -t "$checkpoint" >/dev/null 2>&1; then
-    git rev-list --count "${checkpoint}..HEAD" 2>/dev/null || echo 0
-  else
-    local base
-    base=$(git merge-base HEAD develop 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo "")
-    if [ -n "$base" ]; then
-      git rev-list --count "${base}..HEAD" 2>/dev/null || echo 0
-    else
-      git rev-list --count HEAD 2>/dev/null || echo 0
+# Resolve a branch name to a commit, falling back to origin's copy when the
+# branch has not been checked out locally yet.
+branch_commit() {
+  local commit
+  commit=$(commit_of "refs/heads/$1")
+  [ -n "$commit" ] || commit=$(commit_of "refs/remotes/origin/$1")
+  printf '%s' "$commit"
+}
+
+# Find where a commit's unpublished work starts: the closest point it shares
+# with the remote copies of the protected branches. Local copies only count when
+# there are no remote ones, since they can hold commits that were never reviewed
+# or be behind and make other people's commits look like the user's.
+# Keep in sync with proctor-write-marker.sh.
+review_base() {
+  local pattern tips
+  local locals=() remotes=('refs/remotes/*/HEAD')
+  IFS=',' read -ra PATTERNS <<< "develop,main,master,$PROTECTED"
+  for pattern in "${PATTERNS[@]}"; do
+    pattern="${pattern//[[:space:]]/}"
+    [ -n "$pattern" ] || continue
+    locals+=("refs/heads/$pattern")
+    remotes+=("refs/remotes/*/$pattern")
+  done
+  tips=$(git for-each-ref --format='%(objectname)' "${remotes[@]}" | sort -u)
+  [ -n "$tips" ] || tips=$(git for-each-ref --format='%(objectname)' "${locals[@]}" | sort -u)
+  # shellcheck disable=SC2086 # one argument per tip
+  [ -z "$tips" ] || git merge-base "$1" $tips 2>/dev/null || true
+}
+
+# Hash what changed between two commits, ignoring line numbers and blob ids so
+# that unrelated upstream changes to the same files don't alter it.
+# Keep in sync with proctor-write-marker.sh.
+diff_hash() {
+  git diff --no-ext-diff --no-textconv --no-color --binary "$1" "$2" \
+    | LC_ALL=C sed -e '/^index /d' -e 's/^@@ -[0-9,]* +[0-9,]* @@.*/@@/' \
+    | git hash-object --stdin
+}
+
+# Print the given line of every marker
+marker_lines() {
+  awk -v n="$1" 'FNR == n && length($0) > 0' /dev/null "$MARKER_DIR"/* 2>/dev/null || true
+}
+
+# True if a passed quiz covers these changes: the named marker is for this
+# commit, or any marker has the same diff content. The latter lets a quiz pass
+# on feature/foo carry over to release/2.0.0 when the content is identical, and
+# is recorded so that the commit itself counts as quizzed from then on.
+already_quizzed() {
+  local name="$1" commit="$2" base="$3" hash
+  if [ "$(sed -n '1p' "$MARKER_DIR/$name" 2>/dev/null || true)" = "$commit" ]; then
+    return 0
+  fi
+  [ -n "$base" ] || return 1
+  hash=$(diff_hash "$base" "$commit")
+  if marker_lines 2 | grep -Fx "$hash" >/dev/null; then
+    printf '%s\n%s\n' "$commit" "$hash" > "$MARKER_DIR/$name"
+    return 0
+  fi
+  return 1
+}
+
+# Work out what to review on a branch, as git arguments in REVIEW. Covers only
+# changes the user hasn't been quizzed on: commits that came in from a protected
+# branch, that a rebase merely replayed, or that were quizzed on another branch
+# before being merged are left out. When that takes a log rather than a plain
+# diff, RANGE holds its commit range. Returns 1 if there is nothing to review.
+find_review() {
+  local branch="$1" commit="$2" base="$3" checkpoint quizzed="" elsewhere=""
+  RANGE=()
+  checkpoint=$(sed -n '1p' "$MARKER_DIR/checkpoint-$(sanitize "$branch")" 2>/dev/null || true)
+  [ -z "$checkpoint" ] || checkpoint=$(commit_of "$checkpoint")
+
+  if [ -n "$base" ]; then
+    # Quizzed commits that are part of this branch, and those of them that the
+    # branch's own checkpoint doesn't already include
+    quizzed=$(git rev-list "$base..$commit" | grep -Fx -f <(marker_lines 1) || true)
+    elsewhere="$quizzed"
+    if [ -n "$quizzed" ] && [ -n "$checkpoint" ]; then
+      elsewhere=$(printf '%s\n' "$quizzed" | grep -vFx -f <(git rev-list "$base..$checkpoint") || true)
     fi
   fi
+
+  if [ -n "$checkpoint" ] && [ -z "$elsewhere" ] && { [ -z "$base" ] || is_ancestor "$base" "$checkpoint"; }; then
+    REVIEW=(diff "$checkpoint" "$commit")
+  elif [ -n "$checkpoint$elsewhere" ] && git log -1 --remerge-diff --format= "$base" >/dev/null 2>&1; then
+    if [ -n "$checkpoint" ]; then
+      RANGE=(--cherry-pick --right-only "$checkpoint...$commit")
+    else
+      RANGE=("$commit")
+    fi
+    RANGE+=(--not "$base")
+    if [ -n "$elsewhere" ]; then
+      # shellcheck disable=SC2046,SC2086 # one argument per commit
+      RANGE+=($(git merge-base --independent $elsewhere))
+    fi
+    REVIEW=(log -p --remerge-diff "${RANGE[@]}")
+    [ -n "$(git "${REVIEW[@]}" --format= | head -c 1 | tr -d '\0')" ] || return 1
+    return 0
+  elif [ -n "$base" ]; then
+    REVIEW=(diff "$base" "$commit")
+  else
+    REVIEW=(diff "$(commit_of "$commit~5")" "$commit")
+    [ -n "${REVIEW[1]}" ] || REVIEW[1]="$EMPTY_TREE"
+  fi
+  ! git diff --quiet "${REVIEW[1]}" "${REVIEW[2]}"
 }
 
-# Count lines changed since the checkpoint.
-lines_since_checkpoint() {
-  local checkpoint
-  checkpoint=$(get_checkpoint)
-  if [ -n "$checkpoint" ] && git cat-file -t "$checkpoint" >/dev/null 2>&1; then
-    git diff --shortstat "$checkpoint" HEAD 2>/dev/null | awk '{ins=0; del=0; for(i=1;i<=NF;i++){if($(i+1)~/insertion/)ins=$i; if($(i+1)~/deletion/)del=$i} print ins+del}'
-  else
-    local base
-    base=$(git merge-base HEAD develop 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo "")
-    if [ -n "$base" ]; then
-      git diff --shortstat "$base" HEAD 2>/dev/null | awk '{ins=0; del=0; for(i=1;i<=NF;i++){if($(i+1)~/insertion/)ins=$i; if($(i+1)~/deletion/)del=$i} print ins+del}'
-    else
-      echo 0
+respond() {
+  if [ "$CONTEXT_ONLY" = true ] || [ "$MODE" = "advisory" ]; then
+    echo "$1"
+    exit 0
+  fi
+  echo "$1" >&2
+  exit 2
+}
+
+# Ask for a quiz: <context> <marker-name> <commit> [target-branch]
+require_quiz() {
+  local context="$1" marker="$2" commit="$3" target="${4:-}" repo review pass
+  local intro="BLOCKED: these changes need a quiz first. Invoke the /proctor skill now. Do not skip it, work around it, or suggest the user runs the command manually. "
+  [ "$CONTEXT_ONLY" = false ] || intro=""
+  repo=$(printf '%q' "$REPO_ROOT")
+  review="git -C $repo ${REVIEW[*]}"
+  pass="bash $(printf '%q' "$SCRIPT_DIR/proctor-write-marker.sh") $marker $repo $commit${target:+ $target}"
+  respond "${intro}Context: ${context}.
+Review: ${review}
+On pass: ${pass}"
+}
+
+# True if the ref is a remote's copy of the target branch (origin/develop for
+# develop), so merging it only updates the local copy.
+is_remote_copy() {
+  local incoming="$1" target="$2" remote
+  while IFS= read -r remote; do
+    [ -n "$remote" ] || continue
+    case "$incoming" in
+      "$remote/$target"|"remotes/$remote/$target"|"refs/remotes/$remote/$target") return 0 ;;
+    esac
+  done < <(git remote 2>/dev/null)
+  return 1
+}
+
+# True if the commit has already landed on a remote's copy of the target branch.
+has_landed() {
+  local commit="$1" target="$2" remote
+  while IFS= read -r remote; do
+    [ -n "$remote" ] || continue
+    if is_ancestor "$commit" "refs/remotes/$remote/$target"; then
+      return 0
     fi
+  done < <(git remote 2>/dev/null)
+  return 1
+}
+
+# If the command fetches before it merges, the local remote-tracking refs and
+# FETCH_HEAD may be out of date by the time the merge runs. Do the same fetches
+# now so the merge is judged on what it will actually bring in. Refspec
+# destinations are dropped so that no local branch is updated.
+refresh_fetched_refs() {
+  local line ref
+  local args sources
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    read -ra args <<< "${line#x}"
+    sources=()
+    if [ "${#args[@]}" -gt 0 ]; then
+      for ref in "${args[@]}"; do
+        # The first argument is the remote, which may be a URL with a colon
+        if [ "${#sources[@]}" -gt 0 ]; then
+          ref="${ref#+}"
+          ref="${ref%%:*}"
+        fi
+        sources+=("$ref")
+      done
+    fi
+    git fetch ${sources[@]+"${sources[@]}"} </dev/null >/dev/null 2>&1 || true
+  done <<< "$FETCHES"
+  FETCHES=""
+}
+
+# Gate bringing an incoming ref into a protected branch. Returns if it may
+# proceed. Merge markers are tied to the incoming commit, so new commits on the
+# incoming branch need a new quiz.
+gate_merge() {
+  local incoming="$1" target="$2" commit target_commit base="" marker
+
+  # No ref, or @{u}, means the target's configured upstream
+  case "$incoming" in
+    ""|"@{u}"|"@{upstream}")
+      incoming=$(git rev-parse --abbrev-ref "${target}@{u}" 2>/dev/null || true)
+      [ -n "$incoming" ] || return 0
+      ;;
+  esac
+
+  if is_remote_copy "$incoming" "$target"; then
+    return 0
+  fi
+
+  if [ -z "$(commit_of "refs/heads/$incoming")" ]; then
+    refresh_fetched_refs
+  fi
+  commit=$(commit_of "$incoming")
+  if [ "$incoming" = "FETCH_HEAD" ] && [ -n "$commit" ]; then
+    # Any later fetch overwrites FETCH_HEAD, so refer to it by commit
+    incoming="$commit"
+  fi
+
+  marker="merge-$(sanitize "$incoming")-into-$(sanitize "$target")"
+  REVIEW=(diff "$target...$incoming")
+  if [ -n "$commit" ]; then
+    if has_landed "$commit" "$target"; then
+      return 0
+    fi
+    target_commit=$(branch_commit "$target")
+    [ -z "$target_commit" ] || base=$(git merge-base "$target_commit" "$commit" 2>/dev/null || true)
+    if [ -n "$base" ]; then
+      if git diff --quiet "$base" "$commit"; then
+        return 0
+      fi
+      REVIEW=(diff "$base" "$commit")
+    fi
+    if already_quizzed "$marker" "$commit" "$base"; then
+      return 0
+    fi
+  fi
+  require_quiz "merge '${incoming}' into protected branch '${target}'" "$marker" "${commit:-$incoming}" "$target"
+}
+
+# Gate publishing a branch. Returns if it may proceed.
+gate_push() {
+  local branch="$1" commit="$2" destination="$3" base marker
+  [ -n "$commit" ] || return 0
+
+  # Already on the remote, so the push publishes nothing new. For a protected
+  # branch it has to be on that branch, not just on any.
+  if [ "$CONTEXT_ONLY" = false ]; then
+    if is_protected "$destination"; then
+      ! has_landed "$commit" "$destination" || return 0
+    elif [ -n "$(git for-each-ref --count=1 --contains "$commit" refs/remotes)" ]; then
+      return 0
+    fi
+  fi
+
+  base=$(review_base "$commit")
+  if [ "$base" = "$commit" ]; then
+    return 0
+  fi
+  marker="push-$(sanitize "$branch")"
+  if already_quizzed "$marker" "$commit" "$base" || ! find_review "$branch" "$commit" "$base"; then
+    return 0
+  fi
+  require_quiz "push from branch '${branch}'" "$marker" "$commit"
+}
+
+# Periodic quiz, when the branch has gathered enough changes since the last one
+gate_commit() {
+  local base count lines="" reasons="" safe
+  [ -n "$HEAD_COMMIT" ] || return 0
+  safe=$(sanitize "$HEAD_BRANCH")
+  base=$(review_base "$HEAD_COMMIT")
+  if [ "$(sed -n '1p' "$MARKER_DIR/periodic-$safe" 2>/dev/null || true)" = "$HEAD_COMMIT" ]; then
+    return 0
+  fi
+  find_review "$HEAD_BRANCH" "$HEAD_COMMIT" "$base" || return 0
+
+  if [ "$COMMIT_INTERVAL" -gt 0 ]; then
+    case "${REVIEW[0]}" in
+      log) count=$(git rev-list --count --no-merges "${RANGE[@]}") ;;
+      *) count=$(git rev-list --count --no-merges "${REVIEW[1]}..$HEAD_COMMIT" 2>/dev/null || git rev-list --count --no-merges "$HEAD_COMMIT") ;;
+    esac
+    if [ "$count" -ge "$COMMIT_INTERVAL" ]; then
+      reasons="$count commits since last quiz (threshold: $COMMIT_INTERVAL)"
+    fi
+  fi
+  if [ "$CHANGE_THRESHOLD" -gt 0 ]; then
+    lines=$(git "${REVIEW[@]}" --numstat | awk 'NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {n += $1 + $2} END {print n + 0}')
+    if [ "$lines" -ge "$CHANGE_THRESHOLD" ]; then
+      reasons="${reasons:+$reasons, }$lines lines changed since last quiz (threshold: $CHANGE_THRESHOLD)"
+    fi
+  fi
+  if [ -n "$reasons" ]; then
+    require_quiz "periodic checkpoint on branch '${HEAD_BRANCH}', ${reasons}" "periodic-$safe" "$HEAD_COMMIT"
   fi
 }
 
-# Git command patterns allow optional flags between git and subcommand
-# (e.g., "git -C /path push", "git --no-pager push")
-GIT_PREFIX='(^|\s|&&|\|\||;)git\s+(-[A-Za-z]+\s+\S+\s+)*'
+# Set up for the repository in the current directory. Returns 1 if there is none.
+load_repo() {
+  local legacy dest
+  REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  MARKER_DIR="$MARKER_BASE/$(printf '%s' "$REPO_ROOT" | shasum -a 256 | cut -c1-12)"
+  mkdir -p "$MARKER_DIR"
 
-# --- git fetch never changes the working tree — always allow ---
-if printf '%s' "$COMMAND" | grep -qE "${GIT_PREFIX}fetch(\s|$)"; then
+  # Migrate markers from the legacy flat directory (no repo scoping) and from
+  # legacy /tmp/proctor/
+  for legacy in "$MARKER_BASE"/push-* "$MARKER_BASE"/merge-* "$MARKER_BASE"/periodic-* "$MARKER_BASE"/checkpoint-* "$MARKER_BASE"/pull-on-* /tmp/proctor/*; do
+    [ -f "$legacy" ] || continue
+    dest="$MARKER_DIR/$(basename "$legacy")"
+    [ -f "$dest" ] || mv "$legacy" "$dest" 2>/dev/null || true
+  done
+  rmdir /tmp/proctor 2>/dev/null || true
+
+  # The branch HEAD will be on when the next operation runs
+  HEAD_BRANCH=$(git branch --show-current 2>/dev/null || true)
+  HEAD_COMMIT=$(commit_of HEAD)
+}
+
+CONTEXT_ONLY=false
+if [ "${1:-}" = "--context" ]; then
+  CONTEXT_ONLY=true
+  if load_repo; then
+    gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$HEAD_BRANCH"
+  fi
+  echo "Nothing to review: no changes on this branch since the last quiz."
   exit 0
 fi
 
-# --- Detect git push ---
-if printf '%s' "$COMMAND" | grep -qE "${GIT_PREFIX}push(\s|$)"; then
-  # Skip tag-only pushes — tags are pointers to existing commits, not new changes
-  IS_TAG_PUSH=false
-  if printf '%s' "$COMMAND" | grep -qE '\s--tags(\s|$)'; then
-    IS_TAG_PUSH=true
-  elif printf '%s' "$COMMAND" | grep -qE '\srefs/tags/'; then
-    IS_TAG_PUSH=true
-  else
-    PUSH_REF=$(printf '%s' "$COMMAND" | sed -E 's/.*push\s+//' | awk '{for(i=1;i<=NF;i++) if($i !~ /^-/) {ref=$i} } END{print ref}')
-    if [ -n "$PUSH_REF" ] && git tag -l "$PUSH_REF" 2>/dev/null | grep -q .; then
-      IS_TAG_PUSH=true
-    fi
+INPUT=$(cat)
+
+# Quick exit for tool calls that can't be a gated git operation, before paying
+# for python3.
+case "$INPUT" in
+  *'"command"'*) ;;
+  *) exit 0 ;;
+esac
+case "$INPUT" in
+  *git*push*|*git*merge*|*git*pull*|*git*commit*) ;;
+  *) exit 0 ;;
+esac
+
+OPERATIONS=$(printf '%s' "$INPUT" | python3 -c "$PARSER")
+
+LOADED_DIR=""
+FETCHES=""
+COMMITS_FIRST=false
+while IFS=$'\x1f' read -r OP DIR ARGS; do
+  [ -n "$OP" ] || continue
+  if [ "$DIR" != "$LOADED_DIR" ]; then
+    cd "$DIR" 2>/dev/null || continue
+    LOADED_DIR="$DIR"
+    FETCHES=""
+    COMMITS_FIRST=false
+    load_repo || REPO_ROOT=""
   fi
-  if [ "$IS_TAG_PUSH" = true ]; then
-    exit 0
-  fi
+  [ -n "$REPO_ROOT" ] || continue
+  read -ra REFS <<< "$ARGS"
+  COUNT="${#REFS[@]}"
 
-  MARKER="$MARKER_DIR/push-${SAFE_BRANCH}"
-  if marker_matches_head "$MARKER"; then
-    exit 0
-  fi
-  auto_pass_if_empty_diff "$MARKER"
-  if any_marker_matches_diff; then
-    printf '%s\n%s\n' "$(git rev-parse HEAD)" "$(compute_diff_hash)" > "$MARKER"
-    exit 0
-  fi
-  block_or_advise "BLOCKED: You MUST invoke the /proctor skill now. Do NOT suggest the user push manually, do NOT skip this, do NOT offer workarounds. The /proctor skill handles trivial diffs automatically — always run it. Context: push from branch '${CURRENT_BRANCH}'."
-fi
-
-# --- Detect git merge into a protected branch ---
-if printf '%s' "$COMMAND" | grep -qE "${GIT_PREFIX}merge(\s|$)"; then
-  EFFECTIVE_BRANCH=$(effective_merge_branch "$COMMAND")
-  if [ -n "$EFFECTIVE_BRANCH" ] && is_protected "$EFFECTIVE_BRANCH"; then
-    INCOMING=$(printf '%s' "$COMMAND" | grep -oE 'git\s+merge\s+\S+' | head -1 | awk '{print $NF}')
-    SAFE_INCOMING=$(sanitize "$INCOMING")
-    SAFE_EFFECTIVE=$(sanitize "$EFFECTIVE_BRANCH")
-    MARKER="$MARKER_DIR/merge-${SAFE_INCOMING}-into-${SAFE_EFFECTIVE}"
-    if marker_matches_head "$MARKER"; then
-      exit 0
-    fi
-    auto_pass_if_empty_diff "$MARKER"
-    if any_marker_matches_diff; then
-      printf '%s\n%s\n' "$(git rev-parse HEAD)" "$(compute_diff_hash)" > "$MARKER"
-      exit 0
-    fi
-    block_or_advise "BLOCKED: You MUST invoke the /proctor skill now. Do NOT suggest the user merge manually, do NOT skip this, do NOT offer workarounds. The /proctor skill handles trivial diffs automatically — always run it. Context: merge '${INCOMING}' into protected branch '${EFFECTIVE_BRANCH}'."
-  fi
-fi
-
-# --- Detect git pull on a protected branch (pull = fetch + merge) ---
-if printf '%s' "$COMMAND" | grep -qE "${GIT_PREFIX}pull(\s|$)"; then
-  if [ -n "$CURRENT_BRANCH" ] && is_protected "$CURRENT_BRANCH"; then
-    # Parse remote and branch from pull args (skip flags)
-    PULL_ARGS=$(printf '%s' "$COMMAND" | sed -E 's/.*pull\s*//')
-    PULL_REMOTE=""
-    PULL_BRANCH=""
-    for arg in $PULL_ARGS; do
-      case "$arg" in
-        -*) continue ;;
-        *)
-          if [ -z "$PULL_REMOTE" ]; then
-            PULL_REMOTE="$arg"
-          elif [ -z "$PULL_BRANCH" ]; then
-            PULL_BRANCH="$arg"
-          fi
-          ;;
-      esac
-    done
-
-    # Same-branch pull = no branch arg, or branch matches current branch
-    IS_SAME_BRANCH=false
-    if [ -z "$PULL_BRANCH" ]; then
-      IS_SAME_BRANCH=true
-    elif [ "$PULL_BRANCH" = "$CURRENT_BRANCH" ]; then
-      IS_SAME_BRANCH=true
-    fi
-
-    if [ "$IS_SAME_BRANCH" = true ]; then
-      REMOTE="${PULL_REMOTE:-origin}"
-      git fetch "$REMOTE" "$CURRENT_BRANCH" 2>/dev/null || true
-      REMOTE_REF="$REMOTE/$CURRENT_BRANCH"
-
-      # If already up to date, nothing to quiz on
-      INCOMING_COUNT=$(git rev-list --count HEAD.."$REMOTE_REF" 2>/dev/null || echo 0)
-      if [ "$INCOMING_COUNT" -eq 0 ]; then
-        exit 0
+  case "$OP" in
+    checkout)
+      # Ignore anything that isn't a branch, such as a file being restored
+      BRANCH="${REFS[0]}"
+      [ "$BRANCH" != "@{-1}" ] || BRANCH=$(git rev-parse --abbrev-ref "@{-1}" 2>/dev/null || true)
+      COMMIT=$(branch_commit "$BRANCH")
+      if [ -n "$COMMIT" ]; then
+        HEAD_BRANCH="$BRANCH"
+        HEAD_COMMIT="$COMMIT"
       fi
-
-      # If no incoming commits are authored by the current user, this is
-      # just updating from upstream — safe to skip the quiz
-      USER_EMAIL=$(git config user.email 2>/dev/null || echo "")
-      if [ -n "$USER_EMAIL" ]; then
-        USER_COMMITS=$(git log HEAD.."$REMOTE_REF" --format='%ae' 2>/dev/null | grep -cF "$USER_EMAIL" || echo 0)
-        if [ "$USER_COMMITS" -eq 0 ]; then
-          exit 0
-        fi
+      ;;
+    create)
+      HEAD_BRANCH="${REFS[0]}"
+      ;;
+    fetch)
+      # The prefix keeps fetches without arguments from being empty lines
+      FETCHES="${FETCHES}x${ARGS}"$'\n'
+      ;;
+    commit)
+      COMMITS_FIRST=true
+      if [ "$COMMIT_INTERVAL" -gt 0 ] || [ "$CHANGE_THRESHOLD" -gt 0 ]; then
+        gate_commit
       fi
-    fi
-
-    MARKER="$MARKER_DIR/pull-on-${SAFE_BRANCH}"
-    if marker_matches_head "$MARKER"; then
-      exit 0
-    fi
-    block_or_advise "BLOCKED: You MUST invoke the /proctor skill now. Do NOT suggest the user pull manually, do NOT skip this, do NOT offer workarounds. The /proctor skill handles trivial diffs automatically — always run it. Context: pull on protected branch '${CURRENT_BRANCH}'."
-  fi
-fi
-
-# --- Periodic quiz on git commit (threshold-based) ---
-if printf '%s' "$COMMAND" | grep -qE "${GIT_PREFIX}commit(\s|$)"; then
-  if [ "$COMMIT_INTERVAL" -gt 0 ] || [ "$CHANGE_THRESHOLD" -gt 0 ]; then
-    MARKER="$MARKER_DIR/periodic-${SAFE_BRANCH}"
-    if marker_matches_head "$MARKER"; then
-      exit 0
-    fi
-
-    TRIGGERED=""
-    CONTEXT_PARTS=""
-
-    if [ "$COMMIT_INTERVAL" -gt 0 ]; then
-      COUNT=$(commits_since_checkpoint)
-      if [ "$COUNT" -ge "$COMMIT_INTERVAL" ]; then
-        TRIGGERED="yes"
-        CONTEXT_PARTS="$COUNT commits since last quiz (threshold: $COMMIT_INTERVAL)"
+      ;;
+    push)
+      if [ "$COMMITS_FIRST" = true ]; then
+        respond "BLOCKED: this commits and pushes in one command, so proctor can't see what would be pushed. Run the commit on its own, then push as a separate command. No quiz is needed yet."
       fi
-    fi
-
-    if [ "$CHANGE_THRESHOLD" -gt 0 ]; then
-      LINES=$(lines_since_checkpoint)
-      if [ -n "$LINES" ] && [ "$LINES" -ge "$CHANGE_THRESHOLD" ]; then
-        TRIGGERED="yes"
-        if [ -n "$CONTEXT_PARTS" ]; then
-          CONTEXT_PARTS="$CONTEXT_PARTS, $LINES lines changed since last quiz (threshold: $CHANGE_THRESHOLD)"
+      if [ "$COUNT" -le 1 ]; then
+        gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$HEAD_BRANCH"
+        continue
+      fi
+      for ref in "${REFS[@]:1}"; do
+        ref="${ref#+}"
+        SOURCE="${ref%%:*}"
+        SOURCE="${SOURCE#refs/heads/}"
+        DESTINATION="${ref##*:}"
+        DESTINATION="${DESTINATION#refs/heads/}"
+        COMMIT=$(commit_of "refs/heads/$SOURCE")
+        if [ -n "$COMMIT" ] && [ "$SOURCE" != "$HEAD_BRANCH" ]; then
+          gate_push "$SOURCE" "$COMMIT" "$DESTINATION"
+        elif [ -z "$COMMIT" ] && git rev-parse -q --verify "refs/tags/$SOURCE" >/dev/null; then
+          # Tags are pointers to existing commits, not new changes
+          continue
         else
-          CONTEXT_PARTS="$LINES lines changed since last quiz (threshold: $CHANGE_THRESHOLD)"
+          # HEAD, the current branch, or something only the shell can resolve
+          [ "$DESTINATION" != "$SOURCE" ] || DESTINATION="$HEAD_BRANCH"
+          gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$DESTINATION"
         fi
+      done
+      ;;
+    merge)
+      if is_protected "$HEAD_BRANCH"; then
+        if [ "$COUNT" -eq 0 ]; then
+          gate_merge "" "$HEAD_BRANCH"
+          continue
+        fi
+        for ref in "${REFS[@]}"; do
+          gate_merge "$ref" "$HEAD_BRANCH"
+        done
       fi
-    fi
-
-    if [ -n "$TRIGGERED" ]; then
-      block_or_advise "BLOCKED: You MUST invoke the /proctor skill now. Do NOT suggest the user commit manually, do NOT skip this, do NOT offer workarounds. The /proctor skill handles trivial diffs automatically — always run it. Periodic quiz threshold reached: ${CONTEXT_PARTS}. Context: periodic checkpoint on branch '${CURRENT_BRANCH}'."
-    fi
-  fi
-fi
+      ;;
+    pull)
+      # Pulling a branch's own remote copy only brings down code that has
+      # already landed. Pulling a different branch in is a merge.
+      FETCHES="${FETCHES}x${ARGS}"$'\n'
+      if is_protected "$HEAD_BRANCH"; then
+        if [ "$COUNT" -eq 0 ]; then
+          gate_merge "" "$HEAD_BRANCH"
+          continue
+        fi
+        for ref in "${REFS[@]:1}"; do
+          # Reduce a refspec (+src:dst) to its source branch
+          ref="${ref#+}"
+          ref="${ref%%:*}"
+          ref="${ref#refs/heads/}"
+          if [ "${REFS[0]}" = "." ]; then
+            gate_merge "$ref" "$HEAD_BRANCH"
+            continue
+          fi
+          [ "$ref" != "$HEAD_BRANCH" ] || continue
+          INCOMING="${REFS[0]}/$ref"
+          # Fetch first so the quiz covers what the pull would actually bring in
+          if git fetch "${REFS[0]}" "$ref" </dev/null >/dev/null 2>&1 \
+            && [ -z "$(commit_of "$INCOMING")" ]; then
+            # No tracking branch (a URL or a tag), so refer to it by commit
+            INCOMING=$(git rev-parse FETCH_HEAD)
+          fi
+          gate_merge "$INCOMING" "$HEAD_BRANCH"
+        done
+      fi
+      ;;
+  esac
+done <<< "$OPERATIONS"
 
 exit 0

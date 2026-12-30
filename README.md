@@ -6,7 +6,7 @@ Works with **Claude Code** and **Copilot in VS Code** (agent mode).
 
 ## What it does
 
-When your AI assistant tries to run `git push`, `git merge` (into a protected branch), or `git pull` (on a protected branch), a PreToolUse hook blocks the operation and tells it to run the `/proctor` skill. The skill:
+When your AI assistant tries to run `git push` or bring another branch into a protected branch (with `git merge` or `git pull`), a PreToolUse hook blocks the operation and tells it to run the `/proctor` skill. The skill:
 
 1. Diffs the branch to see what changed
 2. Generates 1–5 comprehension questions (scaled by diff size)
@@ -46,7 +46,7 @@ The summary shows:
 - **Recent history**: last 5–10 quizzes with date, branch, operation, and outcome
 - **HTML report**: a self-contained HTML dashboard is written to `~/.proctor/summary.html` with dark mode support, stat cards, and category breakdowns
 
-Quiz history is stored in `~/.proctor/history.jsonl` and persists across sessions. The default summary shows all repos on your machine — filter by repo name or branch to narrow it down. Each entry includes the commit hash and files from the diff, so the summary can point you to specific spots in your git history where you had trouble.
+Quiz history is stored in `~/.proctor/history.jsonl` and persists across sessions. The default summary shows all repos on your machine — filter by repo name or branch to narrow it down. Each entry includes the commit hash and the files your questions were about, so the summary can point you to specific spots in your git history where you had trouble.
 
 The `/proctor summary` skill command also runs the Python script directly — no AI analysis needed, so it doesn't consume extra tokens.
 
@@ -139,14 +139,21 @@ bash uninstall.sh --copilot /path/to/your-project
 Copy the hook and skill into your project's `.claude/` directory:
 
 ```bash
+mkdir -p /path/to/your-project/.claude
 cp -r .claude/hooks /path/to/your-project/.claude/
 cp -r .claude/skills /path/to/your-project/.claude/
 ```
 
-Then add the hook config to your project's `.claude/settings.json`:
+Then add the hook config to your project's `.claude/settings.json`. The permissions let the assistant log quiz results and record passes without asking you each time:
 
 ```json
 {
+  "permissions": {
+    "allow": [
+      "Bash(*proctor-write-marker.sh*)",
+      "Bash(*proctor-log.sh*)"
+    ]
+  },
   "hooks": {
     "PreToolUse": [
       {
@@ -170,7 +177,7 @@ Copy the hook and skill into your project's `.github/` directory:
 
 ```bash
 mkdir -p /path/to/your-project/.github/hooks /path/to/your-project/.github/skills/proctor
-cp .claude/hooks/proctor.sh /path/to/your-project/.github/hooks/
+cp .claude/hooks/*.sh /path/to/your-project/.github/hooks/
 cp .claude/skills/proctor/SKILL.md /path/to/your-project/.github/skills/proctor/
 ```
 
@@ -227,10 +234,10 @@ export PROCTOR_CHANGE_THRESHOLD=300
 You ask your AI assistant to push or merge into develop
   → It calls Bash("git push ...")
     → PreToolUse hook fires, detects git push
-      → Checks for a quiz-passed marker matching current HEAD
-        → No marker (or HEAD changed)? BLOCKED. "Run /proctor."
+      → Checks whether the push has changes you haven't been quizzed on
+        → It does? BLOCKED. "Run /proctor", with the exact changes to review
   → It invokes /proctor
-    → Diffs the branch, generates questions, quizzes you
+    → Reads those changes, generates questions, quizzes you
       → You answer in chat
         → All correct? Marker written, push retried automatically
         → Any wrong? Correct answers explained, re-quiz with new questions
@@ -247,18 +254,25 @@ Periodic (with PROCTOR_COMMIT_INTERVAL=5):
 
 | Command | Blocked? |
 |---------|----------|
-| `git push` | Always |
-| `git push origin feature/foo` | Always |
-| `git commit && git push` | Always (push gate) |
-| `git merge feature/foo` (on `develop`) | Always (protected branch) |
-| `git checkout develop && git merge feature/foo` | Always (detects checkout target) |
-| `git switch develop && git merge feature/foo` | Always (detects switch target) |
-| `git pull` (on `develop`) | Always (protected branch) |
-| `git -C /path/to/repo push` | Always (detects -C flag) |
+| `git push`, `git push origin feature/foo` | If it publishes changes you haven't been quizzed on |
+| `git push` (on `develop`) | Same — covers commits made directly on `develop`, but not branches you were quizzed on before merging |
+| First push of a new repository's main branch | No — there is nothing on the remote to compare with |
+| `git commit && git push` | Always — the assistant is told to commit first, then push separately, so the push can be checked |
+| `git fetch && git push` | Same as `git push` |
+| `git push` when the remote already has the commits | No — nothing new is published |
+| `git push --dry-run`, `git push --delete old-branch` | No — no code is published |
+| `git push` after merging or rebasing on `develop` | Only if your own changes differ from what you were quizzed on |
+| Git commands inside quoted text, heredocs or comments | No — nothing is run |
+| `git fetch` on its own | No — doesn't change your branches |
+| `git merge feature/foo` (on `develop`) | If it brings in changes you haven't been quizzed on |
+| `git checkout develop && git merge feature/foo` | Same as above (detects `checkout` and `switch` targets) |
+| `git pull origin feature/foo` (on `develop`) | Same as a merge |
+| `git pull` (on `develop`) | No — updates your local copy with code that already landed |
+| `git merge origin/develop` (on `develop`) | No — same as above |
+| `git -C /path/to/repo push` | Same as `git push` (detects the `-C` flag) |
 | `git commit -m "fix"` | Only if periodic thresholds are set and exceeded |
 | `git push origin 0.0.1` (a tag) | No — tag pushes are not code changes |
 | `git push --tags` | No — tag pushes are not code changes |
-| `git rebase main` (then push) | Only if the rebase changed the diff content |
 | `git merge develop` (on a feature branch) | No — not a protected target |
 
 ## Files
@@ -267,13 +281,19 @@ Periodic (with PROCTOR_COMMIT_INTERVAL=5):
 bin/
   proctor-skill                       # npm bin entry point
   proctor-summary.py                  # Summary generator (Python, no AI tokens)
+  proctor-write-marker.sh             # Records a passed quiz (same file as in .claude/hooks/)
+  proctor-log.sh                      # Logs a quiz result (same file as in .claude/hooks/)
 .claude/                              # Source files (also used for Claude Code installs)
   hooks/
     proctor.sh                        # PreToolUse hook — detects push/merge/commit, checks markers
+    proctor-write-marker.sh           # Records a passed quiz
+    proctor-log.sh                    # Logs a quiz result to the history
   skills/
     proctor/
       SKILL.md                        # Quiz logic — diff analysis, question generation, evaluation
-  settings.json                       # Hook wiring (Claude Code)
+  settings.json                       # Empty here — the installer adds the hook config to your project's copy
+tests/
+  test_hook.py                        # Hook tests — run with: python3 -m unittest discover tests
 install.sh                            # Installer script (supports --copilot flag)
 uninstall.sh                          # Uninstaller script (supports --copilot flag)
 package.json                          # npm package config
@@ -282,9 +302,11 @@ publish.sh                            # Publish to npm (handles version bump, ta
 ~/.proctor/
   history.jsonl                       # Quiz history log (created on first quiz)
   summary.html                        # HTML summary report (generated by summary command)
-/tmp/proctor/
-  push-{branch}                       # Marker files (ephemeral, per-session)
-  checkpoint-{branch}                 # Periodic quiz checkpoints
+  markers/{repo-id}/                  # Passed quizzes, kept separately for each repo
+    push-{branch}                     # Passed before a push
+    merge-{incoming}-into-{target}    # Passed before a merge into a protected branch
+    periodic-{branch}                 # Passed at a periodic checkpoint
+    checkpoint-{branch}               # Last quiz on the branch — the next one starts from here
 ```
 
-When installed with `--copilot`, the same hook and skill files are copied to `.github/hooks/` and `.github/skills/proctor/`, with hook config in `.github/hooks/proctor.json`.
+When installed with `--copilot`, the same hook, helper scripts and skill file are copied to `.github/hooks/` and `.github/skills/proctor/`, with hook config in `.github/hooks/proctor.json`.
