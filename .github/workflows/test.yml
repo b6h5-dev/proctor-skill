@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The hook has to work with the bash 3.2 that comes with macOS, but the
+      # runner may have a newer one first in its path
+      - name: Use the built-in bash
+        if: runner.os == 'macOS'
+        run: |
+          mkdir "$RUNNER_TEMP/bash"
+          ln -s /bin/bash "$RUNNER_TEMP/bash/bash"
+          echo "$RUNNER_TEMP/bash" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          bash --version | head -n 1
+          git --version
+          python3 --version
+
+      - name: Run tests
+        run: python3 -m unittest discover tests
