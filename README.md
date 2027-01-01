@@ -264,7 +264,7 @@ Periodic (with PROCTOR_COMMIT_INTERVAL=5):
 | `git push` after merging or rebasing on `develop` | Only if your own changes differ from what you were quizzed on |
 | Git commands inside quoted text, heredocs or comments | No — nothing is run |
 | `git fetch` on its own | No — doesn't change your branches |
-| `git merge feature/foo` (on `develop`) | If it brings in changes you haven't been quizzed on |
+| `git merge feature/foo` (on `develop`) | If it brings in changes you haven't been quizzed on — the quiz leaves out the commits you have |
 | `git checkout develop && git merge feature/foo` | Same as above (detects `checkout` and `switch` targets) |
 | `git pull origin feature/foo` (on `develop`) | Same as a merge |
 | `git pull` (on `develop`) | No — updates your local copy with code that already landed |

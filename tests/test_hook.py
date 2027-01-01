@@ -520,6 +520,121 @@ class HookTest(unittest.TestCase):
         self.assertIn("+my-fix", diff)
         self.assertNotIn("their-fix", diff)
 
+    # Merges review only what hasn't been quizzed on
+
+    def quizzed_foo(self):
+        self.git("checkout", "-q", "feature/foo")
+        self.pass_push_quiz()
+
+    def test_merge_reviews_only_commits_after_the_push_quiz(self):
+        self.quizzed_foo()
+        self.commit("foo2")
+        self.git("checkout", "-q", "develop")
+        diff = self.review("git merge feature/foo")
+        self.assertIn("+foo2", diff)
+        self.assertNotIn("+foo\n", diff)
+        self.run_cmd("bash", "-c", self.line(self.hook("git merge feature/foo").stderr, "On pass"))
+        self.assertAllowed("git merge feature/foo")
+
+    def test_merge_reviews_only_commits_after_the_merge_quiz(self):
+        self.run_cmd("bash", "-c", self.line(self.hook("git merge feature/foo").stderr, "On pass"))
+        self.git("checkout", "-q", "feature/foo")
+        self.commit("foo2")
+        self.git("checkout", "-q", "develop")
+        diff = self.review("git merge feature/foo")
+        self.assertIn("+foo2", diff)
+        self.assertNotIn("+foo\n", diff)
+
+    def test_merge_after_a_rebase_reviews_only_new_commits(self):
+        self.quizzed_foo()
+        self.upstream_change()
+        self.git("checkout", "-q", "develop")
+        self.git("merge", "-q", "origin/develop")
+        self.git("rebase", "-q", "develop", "feature/foo")
+        self.commit("foo2")
+        self.git("checkout", "-q", "develop")
+        diff = self.review("git merge feature/foo")
+        self.assertIn("+foo2", diff)
+        self.assertNotIn("+foo\n", diff)
+        self.assertNotIn("theirs", diff)
+
+    def test_merge_of_quizzed_branches_needs_no_quiz(self):
+        """A release merge, once every branch in it was quizzed on and has landed."""
+        self.git("branch", "main", "develop")
+        self.git("push", "-q", "origin", "main")
+        for name in ("foo", "bar"):
+            self.git("checkout", "-q", "-B", f"feature/{name}", *(["develop"] if name == "bar" else ["feature/foo"]))
+            if name == "bar":
+                self.commit("bar")
+            self.pass_push_quiz(f"feature/{name}")
+            self.git("checkout", "-q", "develop")
+            self.git("merge", "-q", "--no-ff", "-m", "merge", f"feature/{name}")
+            self.git("push", "-q", "origin", "develop")
+        self.git("checkout", "-q", "main")
+        self.assertAllowed("git merge develop")
+
+    def test_merge_still_reviews_unquizzed_work_under_a_quizzed_branch(self):
+        """The quiz on a branch doesn't cover what was on develop before it."""
+        self.git("branch", "main", "develop")
+        self.git("push", "-q", "origin", "main")
+        self.upstream_change()
+        self.git("checkout", "-q", "-b", "feature/bar", "origin/develop")
+        self.commit("bar")
+        self.pass_push_quiz("feature/bar")
+        self.git("checkout", "-q", "main")
+        diff = self.review("git merge feature/bar")
+        self.assertIn("+theirs", diff)
+        self.assertNotIn("+bar", diff)
+
+    def test_rebasing_unquizzed_work_does_not_count_as_a_quiz(self):
+        self.git("branch", "main", "develop")
+        self.upstream_change()
+        self.git("checkout", "-q", "-b", "feature/bar", "origin/develop")
+        self.commit("bar")
+        self.pass_push_quiz("feature/bar")
+        self.git("checkout", "-q", "main")
+        self.commit("on-main")
+        self.git("push", "-q", "origin", "main")
+        self.git("rebase", "-q", "main", "feature/bar")
+        self.git("checkout", "-q", "main")
+        diff = self.review("git merge feature/bar")
+        self.assertIn("+theirs", diff)
+        self.assertNotIn("+bar", diff)
+
+    def test_merge_leaves_out_what_already_landed_on_the_remote_target(self):
+        self.upstream_change()
+        self.git("checkout", "-q", "feature/foo")
+        self.git("merge", "-q", "-m", "update", "origin/develop")
+        self.git("checkout", "-q", "develop")
+        diff = self.review("git merge feature/foo")
+        self.assertIn("+foo", diff)
+        self.assertNotIn("theirs", diff)
+
+    def test_merge_reviews_conflict_resolutions_after_a_quiz(self):
+        self.quizzed_foo()
+        self.git("checkout", "-q", "develop")
+        (self.repo / "foo").write_text("theirs\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "conflict")
+        self.git("checkout", "-q", "feature/foo")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "develop"], capture_output=True, env=self.env)
+        (self.repo / "foo").write_text("resolved\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "resolve")
+        self.git("checkout", "-q", "develop")
+        self.assertIn("+resolved", self.review("git merge feature/foo"))
+
+    def test_markers_from_older_versions_still_work(self):
+        self.quizzed_foo()
+        for marker in (self.tmp / "markers").glob("*/*"):
+            marker.write_text("".join(marker.read_text().splitlines(True)[:2]))
+        self.git("checkout", "-q", "develop")
+        self.assertAllowed("git merge feature/foo")
+        self.git("checkout", "-q", "feature/foo")
+        self.commit("foo2")
+        self.git("checkout", "-q", "develop")
+        self.assertIn("+foo2", self.review("git merge feature/foo"))
+
     # First push to an empty remote
 
     def new_repo(self, name="new", remote=True):

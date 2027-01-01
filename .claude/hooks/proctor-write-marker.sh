@@ -100,7 +100,8 @@ if [ -n "$BASE" ] && [ "$BASE" != "$COMMIT" ]; then
   DIFF_HASH=$(diff_hash "$BASE" "$COMMIT")
 fi
 
-printf '%s\n%s\n' "$COMMIT" "$DIFF_HASH" > "$MARKER_DIR/$MARKER_NAME"
+# Line 3 is where the quizzed changes start, so that a merge can leave them out
+printf '%s\n%s\n%s\n' "$COMMIT" "$DIFF_HASH" "$BASE" > "$MARKER_DIR/$MARKER_NAME"
 case "$MARKER_NAME" in
   push-*|periodic-*)
     cp "$MARKER_DIR/$MARKER_NAME" "$MARKER_DIR/checkpoint-${MARKER_NAME#*-}"

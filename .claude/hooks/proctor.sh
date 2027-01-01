@@ -388,7 +388,7 @@ already_quizzed() {
   [ -n "$base" ] || return 1
   hash=$(diff_hash "$base" "$commit")
   if marker_lines 2 | grep -Fx "$hash" >/dev/null; then
-    printf '%s\n%s\n' "$commit" "$hash" > "$MARKER_DIR/$name"
+    printf '%s\n%s\n%s\n' "$commit" "$hash" "$base" > "$MARKER_DIR/$name"
     return 0
   fi
   return 1
@@ -438,6 +438,60 @@ find_review() {
     [ -n "${REVIEW[1]}" ] || REVIEW[1]="$EMPTY_TREE"
   fi
   ! git diff --quiet "${REVIEW[1]}" "${REVIEW[2]}"
+}
+
+# List the commits that passed quizzes covered, out of those in <commits> (the
+# ones being merged from <commit> into <target-commit>). A quiz covers what lies
+# between lines 3 and 1 of its marker, and nothing below that: a quiz on a branch
+# says nothing about other people's work it was started from.
+covered_commits() {
+  local commits="$1" commit="$2" target_commit="$3" name quizzed start
+  shift 3
+  while read -r quizzed start; do
+    if [ -n "$start" ] && printf '%s\n' "$commits" | grep -Fx "$quizzed" >/dev/null; then
+      git rev-list "$start..$quizzed" 2>/dev/null || true
+    fi
+  done < <(awk 'FNR == 1 {c = $1} FNR == 3 && c && $1 {print c, $1}' /dev/null "$MARKER_DIR"/* 2>/dev/null | sort -u)
+
+  # Commits that a rebase replayed since the quizzes recorded in these markers,
+  # recognised by having the same patch as a commit the quiz covered
+  for name in "$@"; do
+    quizzed=$(sed -n '1p' "$MARKER_DIR/$name" 2>/dev/null || true)
+    start=$(sed -n '3p' "$MARKER_DIR/$name" 2>/dev/null || true)
+    if [ -n "$start" ] && [ -n "$(commit_of "$quizzed")" ] && ! is_ancestor "$quizzed" "$commit"; then
+      awk 'NR == FNR {seen[$1] = 1; next} $1 in seen {print $2}' \
+        <(patch_ids "$start..$quizzed") <(patch_ids "$target_commit..$commit")
+    fi
+  done
+}
+
+# Print "<patch id> <commit>" for each commit in a range
+patch_ids() {
+  git log -p --no-merges --no-ext-diff --no-textconv --no-color --binary "$1" 2>/dev/null | git patch-id --stable
+}
+
+# Narrow REVIEW, the full diff of a merge, down to the commits the user hasn't
+# been quizzed on: <marker> <incoming> <target> <commit> <target-commit>. Leaves
+# it alone if there is nothing to leave out, or too many commits remain to list.
+# Returns 1 if there is nothing to review.
+find_merge_review() {
+  local marker="$1" incoming="$2" target="$3" commit="$4" target_commit="$5" all remaining listed
+  all=$(git rev-list "$target_commit..$commit")
+  # What is already on a remote's copy of the target has landed
+  remaining=$(git rev-list "$target_commit..$commit" --not --glob="refs/remotes/*/$target" \
+    | grep -vFx -f <(covered_commits "$all" "$commit" "$target_commit" "$marker" "checkpoint-$(sanitize "$incoming")") || true)
+  [ "$remaining" != "$all" ] || return 0
+  [ -n "$remaining" ] || return 1
+
+  # Leave out commits without changes of their own, such as clean merges
+  listed=$(printf '%s\n' "$remaining" \
+    | git log --stdin --no-walk --remerge-diff --format='%x01%h' --name-only 2>/dev/null) || return 0
+  listed=$(printf '%s\n' "$listed" | awk '/^\001/ {c = substr($0, 2); next} NF && c {print c; c = ""}')
+  [ -n "$listed" ] || return 1
+  if [ "$(printf '%s\n' "$listed" | wc -l)" -le 40 ]; then
+    # shellcheck disable=SC2206 # one argument per commit
+    REVIEW=(log -p --remerge-diff --no-walk $listed)
+  fi
 }
 
 respond() {
@@ -609,6 +663,9 @@ gate_merge() {
       REVIEW=(diff "$base" "$commit")
     fi
     if already_quizzed "$marker" "$commit" "$base"; then
+      return 0
+    fi
+    if [ -n "$base" ] && ! find_merge_review "$marker" "$incoming" "$target" "$commit" "$target_commit"; then
       return 0
     fi
   fi
