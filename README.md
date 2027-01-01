@@ -294,10 +294,13 @@ bin/
   settings.json                       # Empty here — the installer adds the hook config to your project's copy
 tests/
   test_hook.py                        # Hook tests — run with: python3 -m unittest discover tests
+  test_publish.py                     # Release script tests
+.github/workflows/test.yml            # Runs the tests on macOS and Linux for pull requests and main
+CHANGELOG.md                          # Release notes, used for the GitHub releases
 install.sh                            # Installer script (supports --copilot flag)
 uninstall.sh                          # Uninstaller script (supports --copilot flag)
 package.json                          # npm package config
-publish.sh                            # Publish to npm (handles version bump, tag, publish)
+publish.sh                            # Release a version: npm, git tag, GitHub release, Slack message
 
 ~/.proctor/
   history.jsonl                       # Quiz history log (created on first quiz)
