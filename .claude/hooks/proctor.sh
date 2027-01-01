@@ -462,6 +462,60 @@ Review: ${review}
 On pass: ${pass}"
 }
 
+# True if the remote has no branches yet, so that this push is its first one:
+# <remote>. Only asks the remote when there are no remote-tracking branches, so
+# ordinary pushes don't pay for a network call. A remote that can't be reached
+# counts as empty: it may be added by the same command.
+is_first_push() {
+  local remote="$1"
+  [ -z "$(git for-each-ref --count=1 refs/remotes)" ] || return 1
+  if [ -z "$remote" ]; then
+    remote=$(git config "branch.$HEAD_BRANCH.pushRemote" \
+      || git config remote.pushDefault \
+      || git config "branch.$HEAD_BRANCH.remote" \
+      || echo origin)
+  fi
+  [ -z "$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads -- "$remote" </dev/null 2>/dev/null | head -n 1)" ]
+}
+
+# Gate the first push to an empty remote. It can be a whole project worth
+# reviewing or just generated scaffolding, so the user chooses between a quiz
+# and skipping it. Returns if it may proceed.
+gate_first_push() {
+  local branch="$1" commit="$2" quizzed start marker repo pass log
+  quizzed=$(marker_lines 1)
+  while IFS= read -r start; do
+    if [ -n "$start" ] && is_ancestor "$commit" "$start"; then
+      return 0
+    fi
+  done <<< "$quizzed"
+
+  # Start from the last quiz or skip on this branch, or else the closest one it
+  # contains, or else the beginning
+  start=$(sed -n '1p' "$MARKER_DIR/checkpoint-$(sanitize "$branch")" 2>/dev/null || true)
+  [ -z "$start" ] || start=$(commit_of "$start")
+  if [ -z "$start" ] && [ -n "$quizzed" ]; then
+    start=$(git rev-list "$commit" | grep -Fx -m 1 -f <(printf '%s\n' "$quizzed") || true)
+  fi
+  REVIEW=(diff "${start:-$EMPTY_TREE}" "$commit")
+  if git diff --quiet "${REVIEW[1]}" "$commit"; then
+    return 0
+  fi
+
+  marker="push-$(sanitize "$branch")"
+  if [ "$CONTEXT_ONLY" = true ]; then
+    require_quiz "push from branch '${branch}'" "$marker" "$commit"
+  fi
+  repo=$(printf '%q' "$REPO_ROOT")
+  pass="bash $(printf '%q' "$SCRIPT_DIR/proctor-write-marker.sh") $marker $repo $commit"
+  log="bash $(printf '%q' "$SCRIPT_DIR/proctor-log.sh") '{\"operation\":\"push\",\"questions\":0,\"skipped\":true,\"commit\":\"$commit\"}' $repo"
+  respond "BLOCKED: this is the first push to an empty remote, so the user chooses: take a quiz on it, or skip the quiz this once. Ask them and wait for the answer; never choose for them. Quiz: invoke the /proctor skill. Skip: run the On skip command, then push again.
+Context: first push from branch '${branch}'.
+Review: git -C $repo ${REVIEW[*]}
+On pass: ${pass}
+On skip: ${log} && ${pass}"
+}
+
 # True if the ref is a remote's copy of the target branch (origin/develop for
 # develop), so merging it only updates the local copy.
 is_remote_copy() {
@@ -561,9 +615,10 @@ gate_merge() {
   require_quiz "merge '${incoming}' into protected branch '${target}'" "$marker" "${commit:-$incoming}" "$target"
 }
 
-# Gate publishing a branch. Returns if it may proceed.
+# Gate publishing a branch: <branch> <commit> <destination> [remote]. Returns if
+# it may proceed.
 gate_push() {
-  local branch="$1" commit="$2" destination="$3" base marker
+  local branch="$1" commit="$2" destination="$3" remote="${4:-}" base marker
   [ -n "$commit" ] || return 0
 
   # Already on the remote, so the push publishes nothing new. For a protected
@@ -574,10 +629,17 @@ gate_push() {
     elif [ -n "$(git for-each-ref --count=1 --contains "$commit" refs/remotes)" ]; then
       return 0
     fi
+    if is_first_push "$remote"; then
+      gate_first_push "$branch" "$commit"
+      return 0
+    fi
   fi
 
   base=$(review_base "$commit")
   if [ "$base" = "$commit" ]; then
+    if [ "$CONTEXT_ONLY" = true ] && is_first_push "$remote"; then
+      gate_first_push "$branch" "$commit"
+    fi
     return 0
   fi
   marker="push-$(sanitize "$branch")"
@@ -709,7 +771,7 @@ while IFS=$'\x1f' read -r OP DIR ARGS; do
         respond "BLOCKED: this commits and pushes in one command, so proctor can't see what would be pushed. Run the commit on its own, then push as a separate command. No quiz is needed yet."
       fi
       if [ "$COUNT" -le 1 ]; then
-        gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$HEAD_BRANCH"
+        gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$HEAD_BRANCH" "${REFS[0]:-}"
         continue
       fi
       for ref in "${REFS[@]:1}"; do
@@ -720,14 +782,14 @@ while IFS=$'\x1f' read -r OP DIR ARGS; do
         DESTINATION="${DESTINATION#refs/heads/}"
         COMMIT=$(commit_of "refs/heads/$SOURCE")
         if [ -n "$COMMIT" ] && [ "$SOURCE" != "$HEAD_BRANCH" ]; then
-          gate_push "$SOURCE" "$COMMIT" "$DESTINATION"
+          gate_push "$SOURCE" "$COMMIT" "$DESTINATION" "${REFS[0]}"
         elif [ -z "$COMMIT" ] && git rev-parse -q --verify "refs/tags/$SOURCE" >/dev/null; then
           # Tags are pointers to existing commits, not new changes
           continue
         else
           # HEAD, the current branch, or something only the shell can resolve
           [ "$DESTINATION" != "$SOURCE" ] || DESTINATION="$HEAD_BRANCH"
-          gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$DESTINATION"
+          gate_push "${HEAD_BRANCH:-HEAD}" "$HEAD_COMMIT" "$DESTINATION" "${REFS[0]}"
         fi
       done
       ;;

@@ -35,6 +35,9 @@ The hook's block message has everything you need:
 - **Review**: the command that shows exactly what to quiz on. It already
   leaves out changes the user was quizzed on before and other people's work.
 - **On pass**: the command that records a pass
+- **On skip** (only on the first push to an empty remote): the user may skip
+  this quiz. If they haven't said which they want, ask, and wait. On a skip,
+  run this command, retry the push and stop.
 
 If there is no block message (the user ran `/proctor` themselves), get the
 same lines by running `proctor.sh --context` from the first of these that
@@ -112,7 +115,8 @@ twice, name the files to read and suggest they come back after.
 
 ## Rules
 
-- Never pass a wrong answer or skip a quiz on a change that isn't trivial.
+- Never pass a wrong answer or skip a quiz on a change that isn't trivial,
+  unless there is an On skip line and the user chose to skip.
 - If the user says "skip" or "I don't care", remind them the quiz is for their
   benefit. In advisory mode, let them through. In blocking mode, ask for at
   least a genuine attempt.

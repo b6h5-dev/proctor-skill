@@ -520,14 +520,118 @@ class HookTest(unittest.TestCase):
         self.assertIn("+my-fix", diff)
         self.assertNotIn("their-fix", diff)
 
-    def test_first_push_of_a_new_repository(self):
-        self.repo = self.tmp / "new"
+    # First push to an empty remote
+
+    def new_repo(self, name="new", remote=True):
+        self.repo = self.tmp / name
         self.run_cmd("git", "init", "-q", "-b", "main", str(self.repo))
         self.git("config", "user.name", "me")
         self.git("config", "user.email", "me@example.com")
-        self.git("remote", "add", "origin", str(self.tmp / "elsewhere.git"))
-        self.commit("start")
-        self.assertAllowed("git push -u origin main")
+        if remote:
+            self.run_cmd("git", "init", "-q", "--bare", str(self.tmp / f"{name}.git"))
+            self.git("remote", "add", "origin", str(self.tmp / f"{name}.git"))
+        for n in range(7):
+            self.commit(f"start{n}")
+
+    def assertOffered(self, command="git push -u origin main"):
+        result = self.hook(command)
+        self.assertEqual(result.returncode, 2, command)
+        self.assertIn("first push", result.stderr)
+        self.assertIn("On pass: ", result.stderr)
+        self.assertIn("On skip: ", result.stderr)
+        return result.stderr
+
+    def test_first_push_offers_a_quiz_or_a_skip(self):
+        self.new_repo()
+        output = self.assertOffered()
+        diff = self.run_cmd("bash", "-c", self.line(output, "Review")).stdout
+        for n in range(7):
+            self.assertIn(f"+start{n}", diff)
+
+    def test_first_push_goes_through_after_either_choice(self):
+        self.env["HOME"] = str(self.tmp)
+        history = self.tmp / ".proctor" / "history.jsonl"
+        for choice in ("On pass", "On skip"):
+            with self.subTest(choice):
+                self.new_repo(choice.replace(" ", ""))
+                self.run_cmd("bash", "-c", self.line(self.assertOffered(), choice))
+                self.assertAllowed("git push -u origin main")
+                self.assertEqual(history.exists(), choice == "On skip")
+                self.git("push", "-q", "-u", "origin", "main")
+                self.assertAllowed("git push")
+                self.commit("later")
+                output = self.hook("git push").stderr
+                self.assertNotIn("On skip", output)
+                diff = self.run_cmd("bash", "-c", self.line(output, "Review")).stdout
+                self.assertIn("+later", diff)
+                self.assertNotIn("+start", diff)
+        entry = json.loads(history.read_text())
+        self.assertIs(entry["skipped"], True)
+        self.assertEqual(entry["commit"], self.git("rev-parse", "HEAD~1"))
+
+    def test_commits_added_before_the_first_push_are_offered_on_their_own(self):
+        self.new_repo()
+        self.run_cmd("bash", "-c", self.line(self.assertOffered(), "On pass"))
+        self.commit("later")
+        diff = self.run_cmd("bash", "-c", self.line(self.assertOffered(), "Review")).stdout
+        self.assertIn("+later", diff)
+        self.assertNotIn("+start", diff)
+
+    def test_first_push_of_several_branches_is_one_choice(self):
+        self.new_repo()
+        self.git("branch", "develop", "HEAD~1")
+        self.git("branch", "same")
+        command = "git push origin main develop same"
+        self.run_cmd("bash", "-c", self.line(self.assertOffered(command), "On pass"))
+        self.assertAllowed(command)
+
+    def test_first_push_is_recognised_however_it_is_written(self):
+        self.new_repo()
+        url = str(self.tmp / "new.git")
+        for command in ("git push", "git push origin HEAD", f"git push {url} main",
+                        "git push -u origin main --force"):
+            with self.subTest(command):
+                self.assertOffered(command)
+        self.git("checkout", "-q", "-b", "feature/foo")
+        self.assertOffered("git push -u origin feature/foo")
+        self.new_repo("bare", remote=False)
+        self.assertOffered(f"git remote add origin {self.tmp / 'new.git'} && git push -u origin main")
+
+    def test_choice_is_only_offered_for_an_empty_remote(self):
+        # Another branch is already there, but was never fetched
+        self.new_repo()
+        self.git("push", "-q", str(self.tmp / "new.git"), "HEAD~1:refs/heads/other")
+        self.git("checkout", "-q", "-b", "feature/foo")
+        self.commit("foo")
+        output = self.hook("git push -u origin feature/foo").stderr
+        self.assertIn("On pass", output)
+        self.assertNotIn("On skip", output)
+        # A second, empty remote for work that is already compared with origin
+        self.git("fetch", "-q", "origin")
+        self.run_cmd("git", "init", "-q", "--bare", str(self.tmp / "second.git"))
+        self.git("remote", "add", "second", str(self.tmp / "second.git"))
+        self.assertNotIn("On skip", self.hook("git push second feature/foo").stderr)
+
+    def test_manual_quiz_before_the_first_push(self):
+        self.new_repo()
+        output = self.context()
+        self.assertTrue(output.startswith("Context: "), output)
+        self.assertNotIn("On skip", output)
+
+    def test_skips_by_choice_are_not_counted_as_quizzes(self):
+        self.env["HOME"] = str(self.tmp)
+        (self.tmp / ".proctor").mkdir()
+        entries = [
+            {"operation": "push", "questions": 2, "passed": 1, "failed": 1},
+            {"operation": "push", "questions": 0, "skipped": True},
+            {"operation": "push", "questions": 0, "trivial_skip": True},
+        ]
+        (self.tmp / ".proctor" / "history.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
+        report = self.tmp / "report.html"
+        output = self.run_cmd("python3", str(ROOT / "bin" / "proctor-summary.py"), "--html", str(report)).stdout
+        self.assertIn("Total quizzes: 1 (+ 1 trivial skips, 1 skipped by choice)", output)
+        self.assertIn("First-attempt pass rate: 0%", output)
+        self.assertIn("skipped by choice", report.read_text())
 
     # Reviewing only what is new
 
@@ -549,6 +653,7 @@ class HookTest(unittest.TestCase):
                 self.git("config", "user.name", "me", repo=repo)
                 self.git("config", "user.email", "me@example.com", repo=repo)
                 self.commit("before", repo=repo)
+                self.git("update-ref", "refs/remotes/origin/other", "HEAD", repo=repo)
                 self.git("checkout", "-q", "-b", "work", repo=repo)
                 for n in range(7):
                     self.commit(f"new{n}", repo=repo)

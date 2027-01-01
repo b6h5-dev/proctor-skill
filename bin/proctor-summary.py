@@ -40,8 +40,9 @@ def load_entries(repo_filter=None, branch_filter=None):
 
 
 def compute_stats(entries):
-    non_trivial = [e for e in entries if not e.get("trivial_skip")]
+    non_trivial = [e for e in entries if not e.get("trivial_skip") and not e.get("skipped")]
     trivial = [e for e in entries if e.get("trivial_skip")]
+    chosen = [e for e in entries if e.get("skipped")]
     first_attempts = [e for e in non_trivial if e.get("attempt", 1) == 1]
     first_attempt_passes = [e for e in first_attempts if e.get("failed", 0) == 0]
 
@@ -83,6 +84,7 @@ def compute_stats(entries):
     return {
         "total_quizzes": len(non_trivial),
         "trivial_skips": len(trivial),
+        "skipped_by_choice": len(chosen),
         "first_attempts": len(first_attempts),
         "first_attempt_passes": len(first_attempt_passes),
         "first_attempt_pass_rate": (
@@ -119,7 +121,8 @@ def format_text(stats):
     total = stats["total_quizzes"]
     trivial = stats["trivial_skips"]
     rate = stats["first_attempt_pass_rate"]
-    lines.append(f"Total quizzes: {total} (+ {trivial} trivial skips)")
+    chosen = f", {stats['skipped_by_choice']} skipped by choice" if stats["skipped_by_choice"] else ""
+    lines.append(f"Total quizzes: {total} (+ {trivial} trivial skips{chosen})")
     if rate is not None:
         lines.append(f"First-attempt pass rate: {rate}%")
     else:
@@ -149,6 +152,8 @@ def format_text(stats):
             op = entry.get("operation", "")
             if entry.get("trivial_skip"):
                 result = "trivial skip"
+            elif entry.get("skipped"):
+                result = "skipped by choice"
             elif entry.get("failed", 0) == 0:
                 attempt = entry.get("attempt", 1)
                 passed = entry.get("passed", 0)
@@ -215,6 +220,8 @@ def generate_html(stats, repo_filter=None, branch_filter=None):
         op = entry.get("operation", "")
         if entry.get("trivial_skip"):
             result = '<span class="badge skip">skip</span>'
+        elif entry.get("skipped"):
+            result = '<span class="badge skip">skipped by choice</span>'
         elif entry.get("failed", 0) == 0:
             attempt = entry.get("attempt", 1)
             suffix = f" (attempt {attempt})" if attempt > 1 else ""

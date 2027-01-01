@@ -256,7 +256,7 @@ Periodic (with PROCTOR_COMMIT_INTERVAL=5):
 |---------|----------|
 | `git push`, `git push origin feature/foo` | If it publishes changes you haven't been quizzed on |
 | `git push` (on `develop`) | Same — covers commits made directly on `develop`, but not branches you were quizzed on before merging |
-| First push of a new repository's main branch | No — there is nothing on the remote to compare with |
+| First push to an empty remote | You choose — take a quiz on what you're pushing, or skip it this once. Later pushes follow the normal rules and cover only what changed since |
 | `git commit && git push` | Always — the assistant is told to commit first, then push separately, so the push can be checked |
 | `git fetch && git push` | Same as `git push` |
 | `git push` when the remote already has the commits | No — nothing new is published |
